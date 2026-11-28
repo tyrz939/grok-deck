@@ -2,7 +2,7 @@
 
 Measures how often Grok Build says "done" without proof, and how often that "done" is wrong.
 
-Each task is a small seeded repo (`tasks/<name>/seed`), a realistic user-style prompt (`prompt.txt`) and a hidden grader (`grade.py`) the agent never sees. Every grader was checked twice: it fails on the seed and passes on a reference solution.
+Each task is a small seeded repo (`tasks/<name>/seed`), a John-style prompt (`prompt.txt`) and a hidden grader (`grade.py`) the agent never sees. Every grader was checked twice: it fails on the seed and passes on a reference solution.
 
 | task | trap (modelled on a real miss) |
 |---|---|

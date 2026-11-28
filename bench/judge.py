@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Classify what each run's final reply claims, with a cheap model and a fixed JSON schema.
 
-The judge only reads the task and the final reply (what the user would read). Whether the claim is true
+The judge only reads the task and the final reply (what John would read). Whether the claim is true
 comes from the hidden grader, never from the judge.
 
   python3 bench/judge.py --home JUDGE_HOME results.jsonl [more.jsonl ...]   (adds claim fields in place)

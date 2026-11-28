@@ -7,14 +7,15 @@ Node only: no npm dependencies and no build step.
 ## Features
 
 - Live streaming of replies, thinking and tool steps (SSE), with compact collapsible tool cards.
-- Multiple sessions, rename, photos in and out, copy any message, Omarchy theme colours.
+- Multiple sessions, rename, photos in and out, file attachments up to 1 GB (video especially, with upload progress), copy any message, Omarchy theme colours.
 - Approvals answered in the app (Ask, Auto approve, Always-approve), including approvals raised by subagents. Mode changes apply mid-turn.
 - Send now (interrupt) and Send next (persistent queue) while a turn is running.
 - Reliability: stall watchdog with auto-resume, crash and restart recovery, continue-until-done, and stale-state refresh.
 - Proof before done: a turn that edits code without a passing check after the last edit is flagged "Unverified".
 - Long-run mode: multi-hour autonomous runs gated on `GOAL.md` checks, with steering by normal message, an expandable progress panel, and overnight self-recovery (stuck nudges, resume retries); it only stops for a real block, Stop run, or the budget.
 - Artifacts: files Grok writes (HTML, Markdown, SVG, CSV, and 3D models `.glb` / `.gltf` / `.stl` / `.obj`) become versioned cards with a sandboxed preview panel; 3D models open an interactive viewer.
-- Deep mode: a standalone rigor toggle (planner, builder and reviewer) with pstack's poteto-mode router mandatory.
+- Images returned by MCP tools show on the tool step, live and after a reload.
+- Deep mode: a proof run that plans in Grok's Plan mode, does one turn per todo, and proves each item by rerunning its named check.
 - Optional skeptical review: a fresh, read-only Grok rechecks turns that claim done and returns an evidence-backed verdict.
 - `/loop` scheduler for recurring prompts.
 - Installable PWA with push notifications (iOS 16.4+ over HTTPS).
@@ -98,7 +99,26 @@ Every session has the full [pstack](https://github.com/cursor/plugins/tree/main/
 
 ## Deep mode
 
-Deep mode is a standalone toggle chip in the composer bottom row, after the Reasoning chip: muted when off, accent fill when on, one tap to toggle for the session. It is not a reasoning level. When on, it forces Extra high (xhigh) effort, makes pstack's poteto-mode router mandatory, and delegates through the Deep mode planner, builder and reviewer subagents before finishing. pstack is by Lauren Tan (poteto), MIT licensed (see Skills above).
+Deep mode is a standalone toggle chip in the composer bottom row, after the Reasoning chip: muted when off, accent fill when on, one tap to toggle for the session. It is not a reasoning level. When on, it forces Extra high (xhigh) effort and a 500K window on Auto, loads pstack's poteto-mode router and the Deep mode planner, builder and reviewer subagents, and turns your next message into a **proof run**. pstack is by Lauren Tan (poteto), MIT licensed (see Skills above).
+
+A proof run makes Grok's todo list the plan and has Grok Deck enforce it (`lib/deep.js`):
+
+1. **Plan turn.** The first turn runs in Grok's Plan mode (read-only). Grok writes 3 to 8 todos, each ending ` — check: <command>` (or ` — no check: <why>`), and submits them. The Deep card above the composer shows them, with each check. You approve, edit (items and checks as text), or send a message to ask for a different plan. Nothing is edited before you approve.
+2. **One turn per item.** Grok Deck sends a step prompt for the next open item and waits for the turn to end. Grok ends it with `ITEM: DONE`, `ITEM: BLOCKED <reason>` or `ITEM: CANCEL <reason>` (a cancel needs a reason, which stays on the card). The chat shows one line per step; the plan and rules ride in a hidden block.
+3. **Proof per item.** An item is proved only when its named check ran in Grok's own run after the item's last code edit with exit 0, **and** Grok Deck reran the same command itself in the working folder (the same runner and 15 minute timeout as Long run's `GOAL.md` checks) and it passed too. An item with no check is proved by a real check after a code edit, or by a written reason ("no check: <reason>"). The card shows the command, the exit and a short summary; tap a row for the output Grok Deck captured.
+4. **Not proved.** The item is sent back once with exactly what is missing and the exact failing output, then once more as an escalation (Grok runs `grok-escalate strong`). After that the item is Blocked, the run pauses, and the same kind of push notification a Long run BLOCKED sends ("Deep run needs you") goes to your phone. Resume gives that item a fresh set of attempts.
+5. **Gate.** The run is done only when every item is proved or cancelled. Grok Deck then reruns every proved check once more (a later item may have broken an earlier one; one send back), then runs the skeptical review once over the whole diff (when it is on). It ends "5/5 proved, review passed", or with a red "Unfinished: items 2 and 4 unproved". It never stops quietly.
+6. **Steering.** A message sent while the run goes waits for the current item, goes out as a steering turn, and the run resumes at the next open item (Send now stops the current item first and resumes it after). Pause finishes the current item and waits. Stop stops after the current tool call and marks the run stopped, with the unproved items listed. Turning Deep off stops the run.
+
+Budgets: at most 8 items; one retry and one escalation per item; Long run's default time (12 h) and token budget; Grok crashes resume the same item. State is in `data/deep.json` and survives a restart (the watchdog resumes the open item). Grok runs with `GM_DEEP=1`, so the global Stop hooks (`continue-until-done.py`, `evidence-gate.py`) stand down and Grok Deck is the only gate. While a run exists, Grok's own todo step is hidden in the chat so the list is not shown twice. A message with Deep on and no run going starts a new run, so turn Deep off for a quick question.
+
+
+## Context window
+
+Grok 4.7 offers a 256K and a 500K context window. Session settings > Context (also in the new-session settings) picks Auto, 256K or 500K. Auto gives Deep mode and Long run 500K and everything else 256K. The choice applies from the next turn, and the context meter shows the window in use.
+
+- Grok does not expose the window as an ACP config option. The server sends `session/set_model` with `_meta: { contextWindow }` every turn, after the model and effort. Typing `/context-window` into a prompt does nothing over ACP.
+- Grok compacts at 80% of the window: about 205K at 256K, about 400K at 500K.
 
 ## Long run
 
@@ -124,12 +144,13 @@ You can steer it while it runs: send a normal message and the loop pauses, takes
 - One password, one user.
 - This app reads `~/.grok/sessions`. Rename updates that session's summary title fields. It does not change `~/.grok/config.toml`, other repos, or Omarchy settings.
 - No public tunnel. Do not put it behind ngrok, Cloudflare Tunnel, or a router forward.
+- You can attach other files, including video, up to 1 GB, with upload progress.
 - Up to 4 photos per message. Grok drops images under 512 pixels, so tiny pictures are scaled up first. Tool images larger than about 900 KB of base64, and older images past 24 in one transcript, are left out of the phone view. The session file still has them.
 
 ## Tests
 
 - `npm test`: unit checks for the pure helpers.
-- `npm run test:e2e`: starts a second server on port 8799 (`E2E_PORT` to change) with a temporary data folder and a fake Grok (`test/fake-grok.mjs`), then checks process reuse, the start race, SSE ids, wake turns, the origin/host guard, approvals, the long-run DONE gate, no-progress pause, watchdog, queue persistence and restart recovery. It never touches `data/` or the live service.
+- `npm run test:e2e`: starts a second server on port 8799 (`E2E_PORT` to change) with a temporary data folder and a fake Grok (`test/fake-grok.mjs`), then checks process reuse, the start race, SSE ids, wake turns, the origin/host guard, approvals, the long-run DONE gate, the Deep proof run (plan, per-item proof, retry, escalation, blocked, steering, restart), no-progress pause, watchdog, queue persistence and restart recovery. It never touches `data/` or the live service.
 
 ## License
 

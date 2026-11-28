@@ -3,7 +3,7 @@
 # OrbitControls, GLTF/STL/OBJ loaders) as one minified ES module, so the page needs no bundler, import map or CDN.
 # Pinned versions; the output is checked in. Usage: bin/build-three.sh
 set -euo pipefail
-THREE=0.186.1
+THREE=0.187.0
 ESBUILD=0.25.11
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/public/vendor/three"

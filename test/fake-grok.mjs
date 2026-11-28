@@ -9,6 +9,9 @@
 //             [[mv FROM TO]]  [[rm FILE]] (files in the working folder)
 //             [[quiettool MS]] (a tool call that stays silent for MS)  [[write PATH TEXT]]  [[commit MSG]]
 //             [[shell CMD]] (really runs CMD the way Grok's run_terminal_command reports it: kind execute, no diff)
+//             [[plan A | B | C]] (Grok's todo list: a "plan" session update with these items, all pending)
+//             [[tick N]] / [[doing N]] (item N of that list completed / in_progress; the whole list is sent again)
+//             [[exitplan TEXT]] (plan mode's exit_plan_mode request with TEXT as the plan; the answer is said back)
 import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -16,12 +19,16 @@ import path from "node:path";
 import readline from "node:readline";
 
 
-// Skeptical reviewer mode: `grok --agent ... -p <packet> --output-format json`. The verdict comes from a
-// SKFAKE:<kind> marker in the packet (the agent's own final message carries it in the tests).
+// Skeptical reviewer mode: `grok --agent ... --output-format json -p` with the packet on stdin. The verdict comes
+// from a SKFAKE:<kind> marker in the packet (the agent's own final message carries it in the tests).
+// Like real Grok 1.0.92: `-p VALUE` is the prompt and a bare `-p` reads it from stdin. `fromStdin` is logged.
 if (process.argv[2] !== "agent") {
   const argv = process.argv.slice(2);
-  const packet = argv[argv.indexOf("-p") + 1] || "";
-  fs.appendFileSync(path.join(process.env.GROK_HOME, "skeptic.log"), JSON.stringify({ argv: argv.filter((a) => a !== packet), packet }) + "\n");
+  const next = argv[argv.indexOf("-p") + 1];
+  const fromStdin = next == null || next.startsWith("-");
+  let packet = fromStdin ? "" : next;
+  if (fromStdin) for await (const chunk of process.stdin) packet += chunk;
+  fs.appendFileSync(path.join(process.env.GROK_HOME, "skeptic.log"), JSON.stringify({ argv: argv.filter((a) => a !== packet), packet, fromStdin }) + "\n");
   // Real Grok saves a headless `-p` run as a session of its own, in the folder it ran in.
   if (!process.env.FAKE_NO_HEADLESS_SESSION) {
     const id = crypto.randomUUID();
@@ -39,6 +46,10 @@ if (process.argv[2] !== "agent") {
     else if (kind === "wait") setTimeout(() => out(JSON.stringify({ verdict: "pass", summary: "Claims hold", issues: [], unverified: [], ran: [{ command: "npm test", exit: 0 }] })), 1500);
     else if (kind === "issues" || kind === "taint2") out("Reviewing.\n" + JSON.stringify({ verdict: "issues", summary: "Empty input crashes", issues: [issue], unverified: ["handles unicode"], ran: [{ command: "npm test", exit: 0 }] }));
     else if (kind === "noevidence") out(JSON.stringify({ verdict: "issues", summary: "vague", issues: [{ severity: "high", title: "Might be slow", evidence: "" }], unverified: [], ran: [] }));
+    // Synthetic (shape not seen from real Grok): a headless result that carries an MCP image, as a content block
+    // and as a data URL line in the text before the verdict (1.0.92 includes MCP images in headless JSON).
+    else if (kind === "image")
+      out("Looked at the screenshot.\ndata:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\n" + JSON.stringify({ verdict: "pass", summary: "Claims hold with an image", issues: [], unverified: [], ran: [{ command: "npm test", exit: 0 }] }), { content: [{ type: "text", text: "Looked at the screenshot." }, { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" }] });
     else if (kind === "fixed") out(JSON.stringify({ verdict: "pass", summary: "Rechecked: fine", issues: [], unverified: [], ran: [{ command: "npm test", exit: 0 }] }));
     else out(JSON.stringify({ verdict: "pass", summary: "Claims hold", issues: [], unverified: [], ran: [{ command: "npm test", exit: 0 }] }));
   }
@@ -51,6 +62,7 @@ const sessions = new Map(); // id -> { cwd, dir }
 let nextId = 1000;
 const waiting = new Map();
 let current = null; // { id, sessionId, cancelled }
+const todos = new Map(); // sessionId -> [{ content, priority, status }]
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const notify = (method, sessionId, update) => {
@@ -92,7 +104,7 @@ const pluginSkills = pluginDirs.flatMap((dir) => {
     }
   });
 });
-fs.appendFileSync(path.join(home, "plugins.log"), JSON.stringify({ pid: process.pid, dirs: pluginDirs, modelSkills: pluginSkills.filter((s) => s.model).map((s) => s.name) }) + "\n");
+fs.appendFileSync(path.join(home, "plugins.log"), JSON.stringify({ pid: process.pid, dirs: pluginDirs, modelSkills: pluginSkills.filter((s) => s.model).map((s) => s.name), deep: process.env.GM_DEEP || "", longrun: process.env.GM_LONGRUN || "" }) + "\n");
 const advertise = (sid) =>
   notify("session/update", sid, {
     sessionUpdate: "available_commands_update",
@@ -140,6 +152,18 @@ async function prompt(sid, text, turn) {
       notify("_x.ai/session_notification", sid, { sessionUpdate: "response_completed", usage: { input_tokens: 50, output_tokens: 5 } });
     }
     else if (kind === "sleep") await sleep(Number(arg));
+    else if (kind === "plan" || kind === "tick" || kind === "doing") {
+      // Grok's todo list. Every change sends the whole list, as Grok does.
+      if (kind === "plan") todos.set(sid, arg.split(" | ").map((content) => ({ content: content.trim(), priority: "medium", status: "pending" })));
+      else {
+        const list = todos.get(sid) || [];
+        if (list[Number(arg) - 1]) list[Number(arg) - 1].status = kind === "tick" ? "completed" : "in_progress";
+      }
+      notify("session/update", sid, { sessionUpdate: "plan", entries: todos.get(sid) || [] });
+    } else if (kind === "exitplan") {
+      const result = await request("_x.ai/exit_plan_mode", { sessionId: sid, planContent: arg.replace(/\\n/g, "\n") });
+      say(sid, "plan:" + (result?.outcome || "none"));
+    }
     else if (kind === "mv") {
       const [from, to] = arg.split(" ");
       fs.renameSync(path.join(cwd, from), path.join(cwd, to)); // the agent tidies up: the file a message named is gone
@@ -157,6 +181,9 @@ async function prompt(sid, text, turn) {
       const [code, ...cmd] = arg.split(" ");
       notify("session/update", sid, { sessionUpdate: "tool_call", toolCallId: "t" + nextId, title: "run", kind: "execute", status: "in_progress", rawInput: { command: cmd.join(" ") } });
       notify("session/update", sid, { sessionUpdate: "tool_call_update", toolCallId: "t" + nextId++, status: "completed", rawOutput: { type: "Bash", command: cmd.join(" "), exit_code: Number(code) } });
+    } else if (kind === "fail") {
+      notify("session/update", sid, { sessionUpdate: "tool_call", toolCallId: "t" + nextId, title: "run", kind: "execute", status: "in_progress", rawInput: { command: arg } });
+      notify("session/update", sid, { sessionUpdate: "tool_call_update", toolCallId: "t" + nextId++, status: "failed", rawOutput: { type: "Bash", command: arg, exit_code: 1 } });
     } else if (kind === "run") {
       let code = 0;
       try {
@@ -263,6 +290,14 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     case "session/set_mode":
     case "session/set_config_option":
       return reply({});
+    case "session/set_model": {
+      // Like Grok: the window lands in the session's signals.json, which Grok Deck reads for the context meter.
+      const s = sessions.get(p.sessionId);
+      const win = Number(p._meta?.contextWindow) || 256000;
+      if (s) fs.writeFileSync(path.join(s.dir, "signals.json"), JSON.stringify({ contextTokensUsed: 1000, contextWindowTokens: win }));
+      fs.appendFileSync(path.join(home, "models.log"), JSON.stringify({ sessionId: p.sessionId, modelId: p.modelId, contextWindow: win }) + "\n");
+      return reply({ _meta: { model: { Ok: p.modelId } } });
+    }
     case "session/prompt": {
       const text = (p.prompt || []).map((b) => b.text || "").join("\n");
       const turn = { sessionId: p.sessionId, cancelled: false };

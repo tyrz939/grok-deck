@@ -130,6 +130,7 @@ export function rewriteRefs(text, map) {
 
 function sizeText(bytes) {
   const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 * 1024 ? 0 : 1).replace(/\.0$/, "") + " GB";
   if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
   if (n >= 1024) return Math.round(n / 1024) + " KB";
   return n + " B";
@@ -153,7 +154,7 @@ function limitCard(info) {
   return noteCard("File too large to keep", info.label + " · " + sizeText(info.size) + ". " + why);
 }
 
-export const LIMIT_BYTES = 25 * 1024 * 1024;
+export const LIMIT_BYTES = 1024 * 1024 * 1024; // 1 GB: a phone video fits
 
 // The card for a stored reference. Pictures are drawn here; every other type is a placeholder the page fills in.
 function mediaEmbed(info, label) {

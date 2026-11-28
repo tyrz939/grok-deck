@@ -902,7 +902,7 @@ details[open] > summary .tool-line { white-space: normal; overflow-wrap: anywher
 .missing-dir code { font-size: var(--text-code); overflow-wrap: anywhere; }
 .picker-head .button, .picker-head button:last-child { flex: none; }
 
-/* the user's messages: right-aligned bubble tinted from the theme accent */
+/* John's messages: right-aligned bubble tinted from the theme accent */
 .bubble.user {
   margin-left: auto;
   margin-right: 12px;
@@ -1583,6 +1583,7 @@ body[data-view="chat"] .steps > summary,
 body[data-view="chat"] .toolcard .step.tool,
 body[data-view="chat"] .plancard,
 body[data-view="chat"] #longbar,
+body[data-view="chat"] .deepcard,
 body[data-view="chat"] #skeptic,
 body[data-view="chat"] .queued,
 body[data-view="chat"] .perm {
@@ -2102,6 +2103,7 @@ label.field input[readonly] {
 .cwd-row .browse { border-radius: var(--radius-pill); padding: 0 var(--space-4); }
 .sk-btn,
 #longbar .lr-act,
+.deepcard .deep-act,
 button.mini {
   min-height: 32px;
   height: auto;
@@ -2112,6 +2114,7 @@ button.mini {
 }
 #longbar,
 #skeptic,
+.deepcard,
 .plancard { border-radius: var(--radius-card); }
 #skeptic {
   margin: 0 0 var(--space-2);
@@ -2134,9 +2137,10 @@ button.mini {
   border: 1px solid var(--chat-line);
   background: var(--chat-code);
   color: var(--chat-fg);
-  font-family: var(--font-mono);
+  font-family: inherit;
   font-size: var(--text-caption);
   font-weight: var(--weight-strong);
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
 }
 .keys-box {
@@ -2200,6 +2204,7 @@ kbd,
 button.mini,
 .sk-btn,
 #longbar .lr-act,
+.deepcard .deep-act,
 .sheet-form button,
 button {
   background: var(--chat-card);
@@ -2261,7 +2266,8 @@ button.primary,
 #send:not(.stop-mode),
 #jump,
 .badge.wait,
-.sk-btn.primary {
+.sk-btn.primary,
+.deepcard .deep-act.primary {
   background: var(--accent);
   color: var(--on-accent);
   border-color: transparent;
@@ -3036,6 +3042,39 @@ body[data-view="chat"] .steps-body > .toolcard .step.tool,
 .steps-body .step.tool summary { min-height: 36px; padding: var(--space-1) var(--space-2); border-radius: var(--radius-control); }
 body[data-view="chat"] .steps-body .step.tool summary:hover { background: color-mix(in srgb, var(--chat-fg) 6%, transparent); }
 .steps-body .tool-body { padding: var(--space-1) var(--space-2) var(--space-3) var(--space-8); }
+/* Step-group toolbar: a scan header for long lists, a failed-only filter and collapse-all. It stays
+   in flow directly above the bounded step list, which scrolls inside itself, so it is always in view
+   beside the rows it controls and never paints over them. */
+.steps > summary { min-height: 44px; }
+.steps-toolbar {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0 var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--chat-line);
+  border-radius: var(--radius-control);
+  background: var(--chat-code, var(--bg-light));
+  color: var(--chat-fg-dim);
+  font-size: var(--text-caption);
+}
+.steps[open] > .steps-toolbar { display: flex; }
+.steps-summary { flex: 1 1 auto; min-width: 8rem; }
+.steps-tool {
+  min-height: 40px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--chat-line);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.steps-tool.on { color: var(--red, #ef8d80); border-color: var(--red, #ef8d80); }
+.steps-body { max-height: min(62vh, 560px); overflow-y: auto; overscroll-behavior: contain; }
+.steps-body[data-filter="failed"] > :not(.is-failed) { display: none; }
+.steps-body > .is-failed { border-left: 2px solid var(--red, #ef8d80); padding-left: var(--space-2); }
+.steps-body > .is-failed .tool-name { color: var(--red, #ef8d80); }
 @media (prefers-reduced-motion: reduce) { .tool-head .tool-status .ico { animation: none !important; } .chev .ico { transition: none; } }
 
 /* The copy button in a code block is an icon, the same two squares and check as the one under a message. */
@@ -3411,6 +3450,226 @@ body[data-view="chat"] .steps-body > .msg.bubble.earlier-reply {
 #longbar .lr-text { min-width: 0; overflow-wrap: anywhere; color: var(--chat-fg); }
 #longbar code.lr-text { font-family: var(--font-mono); font-size: var(--text-code); }
 #longbar .lr-status { color: var(--chat-fg-dim); white-space: nowrap; }
+
+/* Deep proof run: one card above the composer, in flow. A header (state, current item, actions) over one row per item
+   with its proof line. A row opens to the check output. Same tokens, scale and radii as the long run panel. */
+.deepcard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--chat-line);
+  background: var(--chat-card);
+  color: var(--chat-fg);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+}
+.deepcard[hidden] { display: none; }
+.deepcard[data-status="blocked"],
+.deepcard[data-status="unfinished"] { border-color: var(--danger-ink); }
+.deepcard .deep-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.deepcard .deep-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--chat-fg);
+  text-align: left;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+}
+.deepcard .deep-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--chat-fg-dim);
+}
+.deepcard[data-status="running"] .deep-dot,
+.deepcard[data-status="done"] .deep-dot { background: var(--ok-ink); }
+.deepcard[data-status="planning"] .deep-dot,
+.deepcard[data-status="awaiting"] .deep-dot { background: var(--accent); }
+.deepcard[data-status="paused"] .deep-dot,
+.deepcard[data-status="budget"] .deep-dot { background: var(--warn-ink); }
+.deepcard[data-status="blocked"] .deep-dot,
+.deepcard[data-status="unfinished"] .deep-dot { background: var(--danger-ink); }
+.deepcard .deep-words {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+.deepcard .deep-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-strong);
+  color: var(--chat-fg);
+}
+.deepcard .deep-sub,
+.deepcard .deep-meta {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+  color: var(--chat-fg-dim);
+}
+.deepcard .deep-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deepcard .deep-meta { flex: none; white-space: nowrap; }
+.deepcard .deep-toggle .ico { flex: none; width: 18px; height: 18px; transition: transform 0.15s; }
+.deepcard .deep-toggle[aria-expanded="true"] .ico { transform: rotate(180deg); }
+.deepcard .deep-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.deepcard .deep-act { flex: none; }
+.deepcard .deep-bodywrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  max-height: min(45dvh, 360px);
+  overflow-y: auto;
+  padding-bottom: var(--space-1);
+}
+.deepcard .deep-note {
+  margin: 0;
+  color: var(--chat-fg-dim);
+  overflow-wrap: anywhere;
+}
+.deepcard .deep-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.deepcard .deep-item {
+  min-width: 0;
+  border-radius: var(--radius-control);
+}
+.deepcard .deep-sum {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+  min-height: 44px;
+  padding: var(--space-2) 0;
+  list-style: none;
+  cursor: pointer;
+}
+.deepcard .deep-sum::-webkit-details-marker { display: none; }
+.deepcard .deep-sum .ico { width: 18px; height: 18px; color: var(--chat-fg-dim); }
+.deepcard .deep-item[data-state="proved"] .deep-sum .ico,
+.deepcard .deep-item[data-state="proved"] .deep-status { color: var(--ok-ink); }
+.deepcard .deep-item[data-state="running"] .deep-sum .ico,
+.deepcard .deep-item[data-state="retrying"] .deep-sum .ico,
+.deepcard .deep-item[data-state="escalated"] .deep-sum .ico,
+.deepcard .deep-item[data-state="running"] .deep-status,
+.deepcard .deep-item[data-state="retrying"] .deep-status,
+.deepcard .deep-item[data-state="escalated"] .deep-status { color: var(--chat-fg); }
+.deepcard .deep-item[data-state="running"] .deep-sum .ico { animation: gm-spin 1.2s linear infinite; }
+.deepcard .deep-item[data-state="unproved"] .deep-sum .ico,
+.deepcard .deep-item[data-state="unproved"] .deep-status { color: var(--warn-ink); }
+.deepcard .deep-item[data-state="blocked"] .deep-sum .ico,
+.deepcard .deep-item[data-state="blocked"] .deep-status { color: var(--danger-ink); }
+.deepcard .deep-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--chat-fg);
+  font-weight: var(--weight-strong);
+}
+.deepcard .deep-item[data-state="cancelled"] .deep-text { color: var(--chat-fg-dim); }
+.deepcard .deep-status { color: var(--chat-fg-dim); white-space: nowrap; }
+.deepcard .deep-line {
+  grid-column: 2 / 4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--chat-fg-dim);
+}
+.deepcard .deep-proof,
+.deepcard .deep-check { font-family: var(--font-mono); font-size: var(--text-code); }
+.deepcard .deep-item[data-state="proved"] .deep-proof { color: var(--ok-ink); }
+.deepcard .deep-item[data-state="unproved"] .deep-reason { color: var(--warn-ink); }
+.deepcard .deep-item[data-state="blocked"] .deep-reason { color: var(--danger-ink); }
+.deepcard .deep-item[data-state="cancelled"] .deep-reason,
+.deepcard .deep-item[data-state="retrying"] .deep-reason,
+.deepcard .deep-item[data-state="escalated"] .deep-reason { color: var(--warn-ink); }
+.deepcard .deep-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: 0 0 var(--space-2) var(--space-6);
+}
+.deepcard .deep-kv,
+.deepcard .deep-facts .deep-kv {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+.deepcard .deep-k { color: var(--chat-fg-dim); }
+.deepcard .deep-v { min-width: 0; overflow-wrap: anywhere; color: var(--chat-fg); }
+.deepcard code.deep-v { font-family: var(--font-mono); font-size: var(--text-code); }
+.deepcard .deep-out {
+  max-height: 160px;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-2);
+  overflow: auto;
+  border-radius: var(--radius-control);
+  background: var(--chat-code);
+  color: var(--chat-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-code);
+  font-weight: var(--weight-regular);
+  white-space: pre;
+}
+.deepcard .deep-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.deepcard .deep-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.deepcard .deep-edit {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--chat-line);
+  border-radius: var(--radius-control);
+  background: var(--chat-bg);
+  color: var(--chat-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-code);
+  font-weight: var(--weight-regular);
+  resize: vertical;
+}
+@media (prefers-reduced-motion: reduce) {
+  .deepcard .deep-item[data-state="running"] .deep-sum .ico { animation: none; }
+}
 
 /* Artifacts: a card in the turn that made a file, and one panel for it. The card sits in flow. The panel is an
    overlay on the phone (full screen, like #docview) and the fourth grid column on desktop, in flow beside the chat. */

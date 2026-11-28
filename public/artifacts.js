@@ -215,7 +215,9 @@ export function createArtifactPanel(ui, root) {
       stage.remove();
       note.textContent = error?.constructor?.name === "ExternalRefs"
         ? "This glTF points to files outside itself. Only a GLB or a glTF with embedded data is shown here; download it to open elsewhere."
-        : error?.message === "gone" ? "This version is not in the store any more." : "This model could not be drawn.";
+        : error?.constructor?.name === "ModelTooLarge"
+          ? "This model is too large to draw here (" + (error.stats?.triangles || 0).toLocaleString() + " triangles, " + Math.round((error.stats?.texturePixels || 0) / 1e6) + "M texture pixels); download it to open elsewhere."
+          : error?.message === "gone" ? "This version is not in the store any more." : "This model could not be drawn.";
     }
   }
 

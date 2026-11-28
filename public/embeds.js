@@ -9,6 +9,7 @@ const sizes = new Map();
 
 export function sizeText(bytes) {
   const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 * 1024 ? 0 : 1).replace(/\.0$/, "") + " GB";
   if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
   if (n >= 1024) return Math.round(n / 1024) + " KB";
   return n + " B";

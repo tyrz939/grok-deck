@@ -1,7 +1,7 @@
 // End-to-end tests against a real server on a spare port, with a fake Grok (test/fake-grok.mjs).
 // Run: node test/e2e.mjs   (PORT defaults to 8799; uses a fresh temp data dir, never the live data/)
 import assert from "node:assert/strict";
-import { execSync, spawn } from "node:child_process";
+import { execFileSync, execSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -108,7 +108,7 @@ function paintedOverlaps(page) {
     };
     const hit = (a, b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
     const out = [];
-    const zones = document.querySelectorAll(".msg, .code, .toolcard, .steps, .row, .side-row, .switch-row, .subcard, .plancard, .queued, .perm, .swatch");
+    const zones = document.querySelectorAll(".msg, .code, .toolcard, .steps, .row, .side-row, .switch-row, .subcard, .plancard, .queued, .perm, .swatch, .deepcard");
     for (const zone of zones) {
       if (zone.closest("[hidden]")) continue;
       const inside = [zone, ...zone.querySelectorAll("*")];
@@ -224,6 +224,7 @@ const session = (id) => api("GET", "/api/sessions/" + id).then((r) => r.json);
 const idle = (id) => waitFor(async () => !(await session(id)).running, 20000, "turn to finish");
 const spawns = () => (fs.existsSync(path.join(GHOME, "spawns.log")) ? fs.readFileSync(path.join(GHOME, "spawns.log"), "utf8").trim().split("\n").length : 0);
 const prompts = (id) => (fs.existsSync(path.join(GHOME, "prompts.log")) ? fs.readFileSync(path.join(GHOME, "prompts.log"), "utf8").split("\n").filter((l) => l.startsWith(id)) : []);
+const deepPrompts = (id) => (fs.existsSync(path.join(GHOME, "prompts-full.jsonl")) ? fs.readFileSync(path.join(GHOME, "prompts-full.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((row) => row.sid === id).map((row) => row.text) : []);
 const runFile = (id) => JSON.parse(fs.readFileSync(path.join(DATA, "longrun", id + ".json"), "utf8"));
 function project(name, { git = false, goal = "", turns = [] } = {}) {
   const dir = path.join(tmp, "proj", name);
@@ -263,7 +264,9 @@ async function readStream(id, after, stopWhen, ms = 15000) {
 }
 
 const results = [];
-const SHOTS = path.join(process.env.HOME || "", "Projects/grok-deck/shots");
+// The shots folder of the checkout this test runs from (or E2E_SHOTS), never another checkout's: a worktree's run
+// used to overwrite the live checkout's screenshots.
+const SHOTS = process.env.E2E_SHOTS || path.join(here, "..", "shots");
 fs.mkdirSync(SHOTS, { recursive: true });
 
 async function loadChromium(label) {
@@ -603,6 +606,123 @@ try {
     assert.match(runFile(id).note, /2\/2 checks passed/);
   });
 
+  await check("long run: changed GOAL checks are held for John's approval, never silently accepted", async () => {
+    const dir = project("gate-checks-changed", {
+      git: true, goal: GOAL,
+      turns: [
+        "[[shell printf '# Goal\\nship it\\n\\n## Checks\\n- `true`\\n' > GOAL.md]][[say LONGRUN: DONE]]",
+        "[[say still working\\nLONGRUN: CONTINUE]]",
+        "[[say still working\\nLONGRUN: CONTINUE]]",
+        "[[say still working\\nLONGRUN: CONTINUE]]",
+      ],
+    });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[say starting\\nLONGRUN: CONTINUE]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
+    const id = r.json.sessionId;
+    await waitFor(() => runFile(id).checksChange?.current?.includes("true"), 20000, "checks change held");
+    assert.deepEqual(runFile(id).checksSnapshot.checks, ["test -f ok.txt", "grep -q yes ok.txt"], "snapshot is the checks from run start");
+    assert.equal(runFile(id).status, "running", "a DONE claim against changed checks must not finish the run");
+    await waitFor(() => prompts(id).some((l) => /changed since this run started/.test(l)), 20000, "requeue prompt with the changed-checks explanation");
+    const blind = await api("POST", "/api/sessions/" + id + "/longrun", { action: "approve-checks" });
+    assert.equal(blind.status, 409, "an approval must name the list John was shown");
+    const wrong = await api("POST", "/api/sessions/" + id + "/longrun", { action: "approve-checks", hash: "0".repeat(64) });
+    assert.equal(wrong.status, 409, "an approval of a different list approves nothing");
+    assert.ok(runFile(id).checksChange, "a refused approval leaves the change held");
+    const shown = (await api("GET", "/api/sessions/" + id)).json.longRun.checksChange;
+    assert.ok(shown?.hash, "the panel is given the hash of the list it shows");
+    const approved = await api("POST", "/api/sessions/" + id + "/longrun", { action: "approve-checks", hash: shown.hash });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    assert.equal(approved.json.longRun.checksChange, null, "approval clears the held change");
+    await api("POST", "/api/sessions/" + id + "/longrun", { action: "stop" });
+  });
+
+  await check("long run: checks written on the first turn are the baseline; weakening them before DONE is held", async () => {
+    const dir = project("gate-checks-first-turn", {
+      git: true,
+      turns: [
+        "[[shell printf '# Goal\\nship it\\n\\n## Checks\\n- `true`\\n' > GOAL.md]][[say weakened\\nLONGRUN: DONE]]",
+        "[[say still working\\nLONGRUN: CONTINUE]]",
+        "[[say still working\\nLONGRUN: CONTINUE]]",
+      ],
+    });
+    const r = await api("POST", "/api/turns", {
+      cwd: dir,
+      prompt: "[[shell printf '# Goal\\nship it\\n\\n## Checks\\n- `test -f ok.txt`\\n' > GOAL.md]][[say wrote the goal\\nLONGRUN: CONTINUE]]",
+      permissionMode: "bypassPermissions",
+      longRun: { hours: 1 },
+    });
+    const id = r.json.sessionId;
+    await waitFor(() => runFile(id).checksChange?.current?.includes("true"), 20000, "weakened checks held");
+    assert.deepEqual(runFile(id).checksSnapshot.checks, ["test -f ok.txt"], "the first turn's checks are the snapshot, not the ones at the first DONE");
+    assert.notEqual(runFile(id).status, "done", "DONE against weakened checks must not finish the run");
+    await api("POST", "/api/sessions/" + id + "/longrun", { action: "stop" });
+  });
+
+  await check("long run: Stop while a resume is pending, then Resume, really resumes", async () => {
+    const dir = project("stop-resume-pending", { git: true, goal: GOAL, turns: ["[[say back\\nLONGRUN: BLOCKED resumed fine]]"] });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[sleep 1500]][[say working\\nLONGRUN: CONTINUE]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
+    const id = r.json.sessionId;
+    await sleep(400);
+    fs.renameSync(dir, dir + "-away"); // the next resume fails and backs off, so a resume stays pending
+    try {
+      await waitFor(() => (runFile(id).fails || 0) >= 2, 20000, "resume failing with a pending retry");
+      const stopped = await api("POST", "/api/sessions/" + id + "/longrun", { action: "stop" });
+      assert.equal(stopped.status, 200);
+    } finally {
+      fs.renameSync(dir + "-away", dir);
+    }
+    const resumed = await api("POST", "/api/sessions/" + id + "/longrun", { action: "resume" });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.json));
+    await waitFor(() => runFile(id).status === "blocked", 15000, "the resumed run started a turn");
+    assert.equal(runFile(id).note, "resumed fine");
+  });
+
+  await check("long run: a DONE rejection's feedback replaces an older pending resume prompt", async () => {
+    const dir = project("gate-newest-prompt", {
+      git: true, goal: GOAL,
+      turns: ["[[write ok.txt yes]][[commit fix]][[say fixed\\nLONGRUN: DONE]]"],
+    });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[sleep 1500]][[say working\\nLONGRUN: CONTINUE]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
+    const id = r.json.sessionId;
+    await sleep(300);
+    // John's message waits behind the turn; the run's resume polls behind it, then his message claims DONE too early.
+    const q = await api("POST", "/api/sessions/" + id + "/queue", { prompt: "[[say all done\\nLONGRUN: DONE]]" });
+    assert.equal(q.status, 200, JSON.stringify(q.json));
+    await waitFor(() => runFile(id).status === "done", 30000, "run done");
+    assert.ok(prompts(id).some((l) => /was not accepted/.test(l) && /test -f ok.txt/.test(l)), "the rejection prompt was dropped for an older Continue prompt");
+  });
+
+  await check("long run: a pending resume never starts a turn while the DONE gate runs", async () => {
+    const SLOW = "# Goal\nship it\n\n## Checks\n- `sleep 2`\n- `test -f ok.txt`\n";
+    const dir = project("gate-hold-timer", { git: true, goal: SLOW, turns: ["[[say must not run mid-gate\\nLONGRUN: CONTINUE]]"] });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[sleep 1500]][[say working\\nLONGRUN: CONTINUE]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
+    const id = r.json.sessionId;
+    await sleep(300);
+    const q = await api("POST", "/api/sessions/" + id + "/queue", { prompt: "[[write ok.txt yes]][[commit fix]][[say all done\\nLONGRUN: DONE]]" });
+    assert.equal(q.status, 200, JSON.stringify(q.json));
+    await waitFor(() => ["done", "blocked", "paused"].includes(runFile(id).status) || prompts(id).some((l) => /superseded before its checks finished/.test(l)), 30000, "gate settled");
+    assert.ok(!prompts(id).some((l) => /must not run mid-gate|superseded before its checks finished/.test(l)), "a turn started while the gate was checking");
+    assert.equal(runFile(id).status, "done", runFile(id).note);
+  });
+
+  await check("malformed session cookie is a 401-style miss, not a 500", async () => {
+    const res = await fetch(BASE + "/api/auth/status", { headers: { Cookie: "gm_session=%E0%A4%A" } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).authenticated, false);
+  });
+
+  await check("queue/now is one call: a Send now message is delivered exactly once", async () => {
+    const dir = project("queue-now-once");
+    const started = await api("POST", "/api/turns", { cwd: dir, prompt: "[[sleep 5000]][[say first done]]", permissionMode: "default", skeptic: "off" });
+    const id = started.json.sessionId;
+    await sleep(400);
+    const sent = await api("POST", "/api/sessions/" + id + "/queue/now", { prompt: "[[say delivered once]]" });
+    assert.equal(sent.status, 200, JSON.stringify(sent.json));
+    await idle(id);
+    await sleep(1200);
+    const lines = prompts(id).filter((l) => l.includes("delivered once"));
+    assert.equal(lines.length, 1, "Send now delivered " + lines.length + " times");
+  });
+
   await check("long run (Ask mode): DONE needs the checks' real exit codes from the turn", async () => {
     const dir = project("gate-ask", {
       git: true,
@@ -680,7 +800,7 @@ try {
     const perm = rows.find((row) => row.ev.type === "permission");
     assert.ok(perm, "the steering turn skipped the approval");
     await api("POST", "/api/sessions/" + id + "/permission", { reqId: perm.ev.reqId, decision: "once" });
-    await waitFor(() => runFile(id).status === "paused", 15000, "paused at the user's request");
+    await waitFor(() => runFile(id).status === "paused", 15000, "paused at John's request");
     assert.match(runFile(id).note, /Paused at your request: paused on request/);
   });
 
@@ -697,7 +817,7 @@ try {
     assert.ok(prompts(id).filter((l) => /You appear stuck/.test(l)).length >= 2, "expected two stuck nudges before pausing");
   });
 
-  await check("long run: repeated Grok crashes self-recover with backoff; the run never stalls for the user", async () => {
+  await check("long run: repeated Grok crashes self-recover with backoff; the run never stalls for John", async () => {
     const dir = project("crashy", { git: true, goal: GOAL, turns: ["[[die 1]]", "[[die 1]]", "[[die 1]]", "[[die 1]]", "[[die 1]]", "[[die 1]]", "[[write x.txt 1]][[say LONGRUN: BLOCKED recovered]]"] });
     const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[die 1]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
     const id = r.json.sessionId;
@@ -867,6 +987,312 @@ try {
     assert.equal(runFile(id).note, "resumed ok");
   });
 
+  // ---- Deep proof run: the plan, one turn per item, a proof per item (lib/deep.js) ----
+  const deepRunOf = async (id) => (await session(id)).deep;
+  const deepWait = (id, test, label, ms = 25000) => waitFor(async () => { const d = await deepRunOf(id); return d && test(d) ? d : false; }, ms, label);
+  const deepPost = (id, action, extra = {}) => api("POST", "/api/sessions/" + id + "/deep", { action, ...extra });
+  const planLine = ([text, check]) => text + " — " + (check ? "check: " + check : "no check: prose only");
+  const planTurn = (items) => "[[plan " + items.map(planLine).join(" | ") + "]][[exitplan " + items.map((item, i) => (i + 1) + ". " + planLine(item)).join("\\n") + "]]";
+  const startDeep = async (name, items, turns, extra = {}) => {
+    const dir = project(name, { git: true, turns });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: planTurn(items), permissionMode: "bypassPermissions", ultra: true, ...extra });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    const id = r.json.sessionId;
+    await deepWait(id, (d) => d.status === "awaiting", "plan waiting for approval");
+    await idle(id);
+    return { id, dir };
+  };
+  await api("PATCH", "/api/skeptic/settings", { mode: "off" });
+
+  await check("deep: the first turn only plans (plan mode, GM_DEEP), the plan waits for John, and approving it runs one turn per item with a proof each", async () => {
+    const { id, dir } = await startDeep("deep-prove", [["Add a.txt", "test -f a.txt"], ["Add b.txt", "grep -q two b.txt"], ["Write the notes"]], [
+      "[[doing 1]][[write a.txt one]][[run test -f a.txt]][[tick 1]][[say Added a.txt.\\nITEM: DONE]]",
+      "[[write b.txt two]][[run grep -q two b.txt]][[say Added b.txt.\\nITEM: DONE]]",
+      "[[say The notes are in the summary.\\nITEM: DONE the notes read cleanly]]",
+    ]);
+    const waiting = await deepRunOf(id);
+    assert.deepEqual(waiting.items.map((i) => [i.text, i.check, i.state]), [["Add a.txt", "test -f a.txt", "pending"], ["Add b.txt", "grep -q two b.txt", "pending"], ["Write the notes", "", "pending"]]);
+    assert.equal(waiting.items[2].noCheck, "prose only");
+    assert.equal(fs.existsSync(path.join(dir, "a.txt")), false, "an item started before the plan was approved");
+    const first = prompts(id);
+    assert.equal(first.length, 1, first.join("|"));
+    assert.match(first[0], /Deep mode plan turn/);
+    assert.match(first[0], /\/poteto-mode/);
+    const spawn = fs.readFileSync(path.join(GHOME, "plugins.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+    assert.equal(spawn.deep, "1");
+    assert.equal(spawn.longrun, "");
+    assert.equal(spawn.dirs.length, 2, "the pstack skills and the Deep subagents");
+    const approved = await deepPost(id, "approve");
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    const done = await deepWait(id, (d) => d.status === "done", "all items proved", 40000);
+    assert.match(done.note, /^3\/3 proved, review off/);
+    assert.deepEqual(done.items.map((i) => i.state), ["proved", "proved", "proved"]);
+    assert.equal(done.items[0].proof.command, "test -f a.txt");
+    assert.equal(done.items[0].proof.code, 0);
+    assert.equal(done.items[0].proof.rerun, true, "Grok Deck did not rerun the check itself");
+    assert.equal(done.items[2].proof.reason, "the notes read cleanly");
+    assert.equal(done.items[0].todo, "completed", "Grok's own tick is kept as a hint");
+    assert.ok(done.items.every((i) => i.tokens > 0), "tokens per item");
+    const p = deepPrompts(id);
+    assert.equal(p.length, 4, p.join("|"));
+    assert.match(p[1], /Deep mode, item 1 of 3: Add a\.txt/);
+    assert.match(p[2], /Deep mode, item 2 of 3: Add b\.txt/);
+    assert.match(p[2], /Already proved:/);
+    assert.match(p[3], /Deep mode, item 3 of 3: Write the notes/);
+    assert.match(p[3], /ITEM: DONE <what you verified/);
+    const saved = JSON.parse(fs.readFileSync(path.join(DATA, "deep.json"), "utf8")).runs[id];
+    assert.equal(saved.status, "done");
+    assert.equal(saved.items.length, 3);
+    // The plan turn left Grok's plan mode, and the proof run no longer holds the session.
+    assert.equal((await session(id)).session.plan, false);
+    assert.equal((await api("POST", "/api/sessions/" + id + "/deep", { action: "pause" })).status, 409);
+  });
+
+  await check("deep: an item ticked without its check running, or checked before a later edit, is sent back once with exactly what is missing, then proved", async () => {
+    const { id, dir } = await startDeep("deep-sendback", [["Make c.txt", "test -f c.txt"], ["Make d.txt", "grep -q final d.txt"]], [
+      "[[write c.txt x]][[tick 1]][[say Done, I think.\\nITEM: DONE]]",
+      "[[run test -f c.txt]][[say Now it is checked.\\nITEM: DONE]]",
+      "[[write d.txt first]][[run grep -q first d.txt]][[write d.txt final]][[say Checked it.\\nITEM: DONE]]",
+      "[[run grep -q final d.txt]][[say Rechecked after the last edit.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    const done = await deepWait(id, (d) => d.status === "done", "both items proved after one send back each", 40000);
+    assert.deepEqual(done.items.map((i) => [i.state, i.attempts]), [["proved", 1], ["proved", 1]]);
+    const p = deepPrompts(id);
+    assert.equal(p.length, 5, p.join("|"));
+    assert.match(p[2], /did not accept your last attempt/);
+    assert.match(p[2], /`test -f c\.txt` did not run after your last code edit/);
+    assert.match(p[2], /This is the one retry/);
+    assert.match(p[4], /`grep -q final d\.txt` did not run after your last code edit/, "the check before the later edit does not count");
+    assert.equal(fs.readFileSync(path.join(dir, "d.txt"), "utf8"), "final\n");
+  });
+
+  await check("deep: a check Grok says passed but Grok Deck's own rerun fails is not proof; retry, escalate, then blocked with the exact error, paused for John", async () => {
+    const FAILING = "grep -q yes e.txt || { echo 'FAIL e.txt: expected yes, got no'; exit 1; }";
+    const { id, dir } = await startDeep("deep-fail", [["Make e.txt say yes", FAILING]], [
+      "[[write e.txt no]][[exec 0 " + FAILING + "]][[say Passed in my run.\\nITEM: DONE]]",
+      "[[run " + FAILING + "]][[say Tried again.\\nITEM: DONE]]",
+      "[[run " + FAILING + "]][[say Escalated.\\nITEM: DONE]]",
+      "[[write e.txt yes]][[run " + FAILING + "]][[say Fixed after John looked.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    const blocked = await deepWait(id, (d) => d.status === "blocked", "blocked after retry and escalation", 40000);
+    const item = blocked.items[0];
+    assert.equal(item.state, "blocked");
+    assert.equal(item.attempts, 3);
+    assert.match(item.reason, /exited 1/);
+    assert.match(blocked.items[0].output, /FAIL e\.txt: expected yes, got no/, "the card keeps the exact error");
+    assert.match(blocked.note, /^Blocked on item 1/);
+    const p = deepPrompts(id);
+    assert.equal(p.length, 4, p.join("|"));
+    assert.match(p[2], /Missing: - Grok Deck reran `grep -q yes e\.txt[^`]*` and it exited 1/, "the retry says exactly what Grok Deck saw");
+    assert.match(p[2], /exact output of Grok Deck's own run:\n```\nFAIL e\.txt: expected yes, got no\n```/, "the retry pastes the failing output");
+    assert.match(p[3], /```\nFAIL e\.txt: expected yes, got no\n```/, "so does the escalation, though Grok's own run of the check had failed");
+    assert.match(p[3], /grok-escalate strong/);
+    assert.match(p[3], /ITEM: BLOCKED <the exact error>/);
+    await sleep(1500);
+    assert.equal(prompts(id).length, 4, "a blocked run keeps sending turns");
+    const resumed = await deepPost(id, "resume");
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.json));
+    const done = await deepWait(id, (d) => d.status === "done", "proved after John resumed it", 40000);
+    assert.equal(done.items[0].state, "proved");
+    assert.equal(fs.readFileSync(path.join(dir, "e.txt"), "utf8"), "yes\n");
+  });
+
+  await check("deep: BLOCKED needs a stop for John at once; CANCEL needs a reason and keeps it on the card", async () => {
+    const { id } = await startDeep("deep-cancel", [["Drop the old thing", "test -f nothing.txt"], ["Keep going", ""]], [
+      "[[say There is nothing to drop.\\nITEM: CANCEL]]",
+      "[[say The item does not apply: nothing.txt never existed.\\nITEM: CANCEL nothing.txt never existed]]",
+      "[[say Looked at it.\\nITEM: DONE it is fine as it is]]",
+    ]);
+    await deepPost(id, "approve");
+    const done = await deepWait(id, (d) => d.status === "done", "run finished", 40000);
+    assert.deepEqual(done.items.map((i) => i.state), ["cancelled", "proved"]);
+    assert.equal(done.items[0].reason, "nothing.txt never existed");
+    assert.equal(done.items[0].attempts, 1, "a cancel without a reason is sent back first");
+    assert.match(done.note, /^1\/2 proved, 1 cancelled/);
+    const blockedRun = await startDeep("deep-blocked-claim", [["Needs a key", "test -f key.txt"]], ["[[say I cannot do this without an API key.\\nITEM: BLOCKED needs the API key from John]]"]);
+    await deepPost(blockedRun.id, "approve");
+    const blocked = await deepWait(blockedRun.id, (d) => d.status === "blocked", "blocked by Grok's own claim");
+    assert.equal(blocked.items[0].reason, "needs the API key from John");
+    assert.equal(prompts(blockedRun.id).length, 2, "it must not retry what Grok said needs John");
+    await deepPost(blockedRun.id, "stop");
+  });
+
+  await check("deep: a message while the run goes steers it between items; the run resumes at the next open item; Stop marks it stopped and unfinished", async () => {
+    const { id } = await startDeep("deep-steer", [["Make f.txt", "test -f f.txt"], ["Make g.txt", "test -f g.txt"], ["Make h.txt", "test -f h.txt"]], [
+      "[[sleep 2500]][[write f.txt 1]][[run test -f f.txt]][[say f done.\\nITEM: DONE]]",
+      "[[write g.txt 1]][[run test -f g.txt]][[say g done.\\nITEM: DONE]]",
+      "[[sleep 20000]][[write h.txt 1]][[run test -f h.txt]][[say h done.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    await deepWait(id, (d) => d.running && d.items[0].state === "running", "item 1 running");
+    const q = await api("POST", "/api/sessions/" + id + "/queue", { prompt: "[[say Understood, g.txt only.]]" });
+    assert.equal(q.status, 200, JSON.stringify(q.json));
+    await deepWait(id, (d) => d.steering?.state === "done" && d.items[0].state === "proved", "steering reply after item 1", 30000);
+    const mid = prompts(id);
+    const at = mid.findIndex((l) => l.includes("Understood, g.txt only"));
+    assert.ok(at > 1 && /item 1 of 3/.test(mid[at - 1]), "the message went after item 1: " + mid.join("|"));
+    await waitFor(() => prompts(id).some((l) => /item 2 of 3/.test(l)), 20000, "item 2 after steering");
+    assert.ok(prompts(id).findIndex((l) => /item 2 of 3/.test(l)) > at, "item 2 came before the steering message");
+    await deepWait(id, (d) => d.items[2].state === "running", "item 3 running", 30000);
+    const stopped = await deepPost(id, "stop");
+    assert.equal(stopped.status, 200);
+    const end = await deepWait(id, (d) => d.status === "stopped" && !d.running, "stopped", 20000);
+    assert.equal(end.note, "Stopped by John. Unfinished: item 3 unproved");
+    assert.deepEqual(end.items.map((i) => i.state), ["proved", "proved", "unproved"]);
+    await sleep(1200);
+    assert.equal((await deepRunOf(id)).status, "stopped", "a stopped run came back");
+  });
+
+  await check("deep: Pause finishes the current item and waits; Resume continues", async () => {
+    const { id } = await startDeep("deep-pause", [["Make i.txt", "test -f i.txt"], ["Make j.txt", "test -f j.txt"]], [
+      "[[sleep 2000]][[write i.txt 1]][[run test -f i.txt]][[say i done.\\nITEM: DONE]]",
+      "[[write j.txt 1]][[run test -f j.txt]][[say j done.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    await deepWait(id, (d) => d.running && d.items[0].state === "running", "item 1 running");
+    assert.equal((await deepPost(id, "pause")).status, 200);
+    await deepWait(id, (d) => d.items[0].state === "proved" && !d.running, "item 1 finished under Pause", 20000);
+    await sleep(1500);
+    const held = await deepRunOf(id);
+    assert.equal(held.status, "paused");
+    assert.equal(held.items[1].state, "pending", "the run went on while paused");
+    assert.equal((await deepPost(id, "resume")).status, 200);
+    await deepWait(id, (d) => d.status === "done", "done after Resume", 30000);
+  });
+
+  await check("deep: Stop in the composer pauses the run on that item instead of starting it again; Resume continues it", async () => {
+    const { id } = await startDeep("deep-composer-stop", [["Make q.txt", "test -f q.txt"]], [
+      "[[sleep 3000]][[write q.txt 1]][[run test -f q.txt]][[say q done.\\nITEM: DONE]]",
+      "[[write q.txt 1]][[run test -f q.txt]][[say q done after the stop.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    await deepWait(id, (d) => d.running && d.items[0].state === "running", "item running");
+    assert.equal((await api("POST", "/api/sessions/" + id + "/cancel", {})).status, 200);
+    const paused = await deepWait(id, (d) => d.status === "paused" && !d.running, "paused by the stop", 20000);
+    assert.match(paused.note, /You stopped the current item/);
+    await sleep(1500);
+    assert.equal(deepPrompts(id).length, 2, "the item was started again by itself");
+    await deepPost(id, "resume");
+    await deepWait(id, (d) => d.status === "done", "done after Resume", 30000);
+    assert.match(deepPrompts(id).at(-1), /interrupted \(you stopped it\)/);
+  });
+
+  await check("deep: a message queued while a plain turn ran, sent with Deep on, starts the run as its plan turn", async () => {
+    const dir = project("deep-queued", { git: true });
+    const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[sleep 2500]][[say plain turn]]", permissionMode: "bypassPermissions", ultra: false });
+    const id = r.json.sessionId;
+    await sleep(400);
+    const q = await api("POST", "/api/sessions/" + id + "/queue", { prompt: planTurn([["Make r.txt", "test -f r.txt"]]), ultra: true });
+    assert.equal(q.status, 200, JSON.stringify(q.json));
+    const plan = await deepWait(id, (d) => d.status === "awaiting" && d.items.length === 1, "the queued message became a plan", 30000);
+    assert.equal(plan.items[0].check, "test -f r.txt");
+    assert.equal(fs.existsSync(path.join(dir, "r.txt")), false);
+    await api("PATCH", "/api/sessions/" + id, { ultra: false });
+  });
+
+  await check("deep: a later item that breaks an earlier proved item is caught by the final rerun, sent back once", async () => {
+    const { id, dir } = await startDeep("deep-regress", [["Make k.txt", "test -f k.txt"], ["Tidy up", ""]], [
+      "[[write k.txt 1]][[run test -f k.txt]][[say k done.\\nITEM: DONE]]",
+      "[[rm k.txt]][[say tidied.\\nITEM: DONE removed the old file]]",
+      "[[write k.txt 2]][[run test -f k.txt]][[say k is back.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    const done = await deepWait(id, (d) => d.status === "done", "done after the regression was fixed", 40000);
+    assert.equal(done.items[0].state, "proved");
+    assert.ok(fs.existsSync(path.join(dir, "k.txt")));
+    assert.match(deepPrompts(id).at(-1), /passed when you proved this item but fails now/);
+  });
+
+  await check("deep: a service restart mid-item resumes the run at the open item, with the proofs kept", async () => {
+    const { id } = await startDeep("deep-restart", [["Make l.txt", "test -f l.txt"], ["Make m.txt", "test -f m.txt"]], [
+      "[[write l.txt 1]][[run test -f l.txt]][[say l done.\\nITEM: DONE]]",
+      "[[sleep 20000]][[write m.txt 1]][[run test -f m.txt]][[say m done.\\nITEM: DONE]]",
+      "[[write m.txt 1]][[run test -f m.txt]][[say m done after the restart.\\nITEM: DONE]]",
+    ]);
+    await deepPost(id, "approve");
+    await deepWait(id, (d) => d.items[0].state === "proved" && d.items[1].state === "running" && d.running, "item 2 running", 30000);
+    server.kill("SIGTERM");
+    await new Promise((resolve) => server.once("exit", resolve));
+    const saved = JSON.parse(fs.readFileSync(path.join(DATA, "deep.json"), "utf8")).runs[id];
+    assert.equal(saved.status, "running");
+    assert.deepEqual(saved.items.map((i) => i.state), ["proved", "running"]);
+    startServer();
+    await waitFor(() => fetch(BASE + "/api/health").then((x) => x.ok), 10000, "server back");
+    const done = await deepWait(id, (d) => d.status === "done", "resumed and finished after the restart", 40000);
+    assert.equal(done.items[0].proof.command, "test -f l.txt");
+    assert.match(deepPrompts(id).at(-1), /Deep mode, item 2 of 2/);
+    // Under load the old Grok can still be exiting when the new server resumes, so that first resume may end in an
+    // error and be resumed again (one of the item's three interruptions). The restart prompt must still have been sent.
+    assert.ok(deepPrompts(id).some((text) => /item 2 of 2[\s\S]*interrupted \(the Grok Deck service restarted\)/.test(text)), deepPrompts(id).join("\n---\n"));
+  });
+
+  await check("deep: a message while the plan waits asks for another plan; a plan with no todo list asks John instead of guessing; turning Deep off stops the run", async () => {
+    const { id } = await startDeep("deep-replan", [["Make n.txt", "test -f n.txt"]], ["[[plan Make n.txt and o.txt — check: test -f o.txt]][[exitplan 1. Make n.txt and o.txt — check: test -f o.txt]]"]);
+    const sent = await api("POST", "/api/turns", { sessionId: id, prompt: "[[plan Make n.txt — check: test -f n.txt | Make o.txt — check: test -f o.txt]][[exitplan 1. Make n.txt — check: test -f n.txt\\n2. Make o.txt — check: test -f o.txt]]", ultra: true });
+    assert.equal(sent.status, 200, JSON.stringify(sent.json));
+    const again = await deepWait(id, (d) => d.status === "awaiting" && d.items.length === 2, "the revised plan", 20000);
+    assert.equal(again.items[1].check, "test -f o.txt");
+    const bare = await api("POST", "/api/turns", { cwd: project("deep-noplan"), prompt: "[[say I will just describe it.]]", ultra: true, permissionMode: "bypassPermissions" });
+    await deepWait(bare.json.sessionId, (d) => d.status === "awaiting" && d.items.length === 0 && /did not return a todo list/.test(d.note), "no todo list is asked back to John");
+    assert.equal((await deepPost(bare.json.sessionId, "approve")).status, 400);
+    await api("PATCH", "/api/sessions/" + id, { ultra: false });
+    assert.equal((await deepRunOf(id)).status, "stopped");
+    await api("PATCH", "/api/sessions/" + bare.json.sessionId, { ultra: false });
+  });
+
+  // A finished run's card starts collapsed; the audit and the shots want its rows.
+  const showDeepCard = async (page) => {
+    await page.waitForSelector("#deepbar:not([hidden]) .deep-toggle");
+    if ((await page.locator("#deepbar .deep-toggle").getAttribute("aria-expanded")) === "false") await page.locator("#deepbar .deep-toggle").click();
+    await page.waitForSelector("#deepbar .deep-item");
+  };
+  // One run in each state a Deep card draws, for the consistency audit and the screenshots. The running one holds a live turn.
+  let deepFxRuns = 0;
+  const deepFixtures = async () => {
+    const n = ++deepFxRuns; // each use gets its own folders: a repeated name has nothing new to commit
+    const longPath = `${process.env.HOME}/Projects/grok-deck/data/a-very-long-folder-name/another-long-folder-name/config.json`;
+    const plan = await startDeep("deep-fx-plan-" + n, [
+      ["Add the /api/settings route and its handler", "node --test test/settings.test.js"],
+      ["Wire the settings page into the router", "npm run build"],
+      ["Write the migration notes"],
+      ["Move the config to " + longPath, "test -f " + longPath],
+    ], []);
+    const proved = await startDeep("deep-fx-proved-" + n, [
+      ["Add a.txt", "test -f a.txt && echo 56 passed"],
+      ["Drop the old thing", "test -f nothing.txt"],
+      ["Write the notes"],
+      ["Add b.txt", "test -f b.txt && echo 3 passed"],
+    ], [
+      "[[write a.txt one]][[run test -f a.txt && echo 56 passed]][[say Added a.txt.\\nITEM: DONE]]",
+      "[[say There is nothing to drop.\\nITEM: CANCEL nothing.txt never existed in this project]]",
+      "[[say Wrote the notes.\\nITEM: DONE the notes read cleanly and link to the plan]]",
+      "[[write b.txt two]][[run test -f b.txt && echo 3 passed]][[say Added b.txt.\\nITEM: DONE]]",
+    ]);
+    await deepPost(proved.id, "approve");
+    const failing = "grep -q yes e.txt || { echo 'FAIL e.txt: expected yes, got no'; exit 1; }";
+    const blocked = await startDeep("deep-fx-blocked-" + n, [["Add a.txt", "test -f a.txt && echo 12 passed"], ["Make e.txt say yes", failing], ["Update the docs"]], [
+      "[[write a.txt one]][[run test -f a.txt && echo 12 passed]][[say Added a.txt.\\nITEM: DONE]]",
+      "[[write e.txt no]][[run " + failing + "]][[say Done, I think.\\nITEM: DONE]]",
+      "[[write e.txt no]][[run " + failing + "]][[say Tried again.\\nITEM: DONE]]",
+      "[[write e.txt no]][[run " + failing + "]][[say Escalated.\\nITEM: DONE]]",
+    ]);
+    await deepPost(blocked.id, "approve");
+    const running = await startDeep("deep-fx-running-" + n, [["Add a.txt", "test -f a.txt && echo 12 passed"], ["Add c.txt", "test -f c.txt"], ["Write the notes"]], [
+      "[[write a.txt one]][[run test -f a.txt && echo 12 passed]][[say Added a.txt.\\nITEM: DONE]]",
+      "[[sleep 900000]]",
+    ]);
+    await deepPost(running.id, "approve");
+    await deepWait(proved.id, (d) => d.status === "done", "proved fixture done", 40000);
+    await deepWait(blocked.id, (d) => d.status === "blocked", "blocked fixture blocked", 40000);
+    await deepWait(running.id, (d) => d.running && d.items[0].state === "proved" && d.items[1].state === "running", "running fixture running", 40000);
+    return { plan, proved, blocked, running };
+  };
+  const stopDeepFixtures = async (fx) => {
+    for (const one of Object.values(fx)) await deepPost(one.id, "stop").catch(() => {});
+  };
+
   // ---- Skeptical review (fake reviewer: test/fake-grok.mjs, verdict chosen by SKFAKE:<kind> in the agent's message) ----
   const skLog = () => (fs.existsSync(path.join(GHOME, "skeptic.log")) ? fs.readFileSync(path.join(GHOME, "skeptic.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   const skState = async (id) => (await session(id)).skeptic;
@@ -915,6 +1341,9 @@ try {
     assert.ok(calls[0].argv.includes("Bash(git commit)"));
     assert.equal(calls[0].argv.filter((arg) => arg === "--deny")[0], "--deny");
     assert.match(calls[0].packet, /Done, fixed the crash/);
+    assert.equal(calls[0].argv.at(-1), "-p", "a bare -p last: the packet goes on stdin, never into argv");
+    assert.equal(calls[0].fromStdin, true);
+    assert.match(calls[0].packet, /^Folder: /);
     assert.match(calls[0].packet, /nothing ran after the last edit/i);
     assert.equal((await api("GET", "/api/sessions/" + skId + "/usage")).json.skeptic.reviews, 1);
   });
@@ -1027,6 +1456,10 @@ try {
     const taint = await skTurn(skProject("sk-taint"), "Done. SKFAKE:taint", { run: false });
     await waitFor(async () => (await skState(taint))?.state === "error", 15000, "taint");
     assert.match((await skState(taint)).note, /Tainted/);
+    // A headless result with an MCP image in it (content block and a data URL line before the JSON) still parses.
+    const img = await skTurn(skProject("sk-image"), "Done. SKFAKE:image", { run: false });
+    await waitFor(async () => (await skState(img))?.state === "pass", 15000, "image pass");
+    assert.equal((await skState(img)).summary, "Claims hold with an image");
   });
 
   await check("cancel stops a running review; a new message cancels it too", async () => {
@@ -1101,7 +1534,7 @@ try {
     assert.equal(runFile(id).skepticRounds, 1);
   });
 
-  await check("long run: a skeptic that keeps rejecting blocks the run for the user", async () => {
+  await check("long run: a skeptic that keeps rejecting blocks the run for John", async () => {
     await api("PATCH", "/api/skeptic/settings", { maxRounds: 1 });
     const dir = skProject("sk-long-block", { goal: GOAL, turns: [] });
     const r = await api("POST", "/api/turns", { cwd: dir, prompt: "[[write ok.txt yes]][[say claim SKFAKE:issues\\nLONGRUN: DONE]]", permissionMode: "bypassPermissions", longRun: { hours: 1 } });
@@ -1622,7 +2055,7 @@ try {
       assert.equal(desk.mark, desk.dot);
       assert.notEqual(desk.mark, "rgba(0, 0, 0, 0)");
       assert.equal(desk.menu, "Session menu");
-      assert.equal(desk.plus, "Add photo");
+      assert.equal(desk.plus, "Add photo or video");
       assert.deepEqual(desk.flow, []);
       const active = desk.rows.filter((item) => item.on);
       const rest = desk.rows.filter((item) => !item.on);
@@ -2527,7 +2960,8 @@ try {
     fs.writeFileSync(path.join(dir, "tool.py"), "import os\n\n# a comment\ndef run(name):\n    return {'name': name, 'n': 42, 'ok': True}\n");
     fs.writeFileSync(path.join(dir, "data.json"), JSON.stringify({ name: "deck", count: 3, ok: true, none: null }, null, 2) + "\n");
     fs.writeFileSync(path.join(dir, "bundle.zip"), Buffer.alloc(3000, 7));
-    fs.writeFileSync(path.join(dir, "huge.mp4"), Buffer.alloc(26 * 1024 * 1024));
+    fs.closeSync(fs.openSync(path.join(dir, "huge.mp4"), "w"));
+    fs.truncateSync(path.join(dir, "huge.mp4"), 1.5 * 1024 * 1024 * 1024); // sparse: over the 1 GB cap, nothing on disk
     const say = [
       "Everything is below.", "",
       "![a picture](pic.png)", "",
@@ -2646,6 +3080,65 @@ try {
     assert.ok(u.dirs[0].startsWith(path.join(DATA, "plugins", "pstack-")) && u.dirs[1].endsWith("ultra-plugin"), JSON.stringify(u.dirs));
   });
 
+  await check("context window: Auto gives Deep mode and Long run 500K and a chat 256K; the session setting overrides it and the meter shows it", async () => {
+    const models = () => fs.readFileSync(path.join(GHOME, "models.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const windowOf = async (sid) => (await api("GET", "/api/sessions/" + sid + "/usage")).json.context?.window;
+    const plain = await api("POST", "/api/turns", { cwd: project("ctx-plain"), prompt: "[[say plain]]", permissionMode: "default", skeptic: "off" });
+    assert.equal(plain.status, 200, JSON.stringify(plain.json));
+    const id = plain.json.sessionId;
+    await idle(id);
+    assert.equal(models().filter((m) => m.sessionId).at(-1).contextWindow, 256000);
+    assert.equal(await windowOf(id), 256000);
+    assert.equal((await session(id)).session.contextWindow, "auto");
+    // Deep mode on Auto: 500K at the next turn, on the same session.
+    await api("PATCH", "/api/sessions/" + id, { ultra: true });
+    await api("POST", "/api/turns", { sessionId: id, prompt: "[[say deep]]", permissionMode: "default", ultra: true, skeptic: "off" });
+    await idle(id);
+    assert.equal(models().at(-1).contextWindow, 500000);
+    assert.equal(await windowOf(id), 500000);
+    // An explicit 256K beats Deep mode; a bad value is refused back to Auto.
+    const patched = await api("PATCH", "/api/sessions/" + id, { contextWindow: "256k" });
+    assert.equal(patched.json.session.contextWindow, "256k");
+    await api("POST", "/api/turns", { sessionId: id, prompt: "[[say small]]", permissionMode: "default", ultra: true, skeptic: "off" });
+    await idle(id);
+    assert.equal(models().at(-1).contextWindow, 256000);
+    assert.equal((await api("PATCH", "/api/sessions/" + id, { contextWindow: "2m" })).json.session.contextWindow, "auto");
+    // A new chat can ask for 500K from the start.
+    const big = await api("POST", "/api/turns", { cwd: project("ctx-big"), prompt: "[[say big]]", permissionMode: "default", contextWindow: "500k", skeptic: "off" });
+    await idle(big.json.sessionId);
+    assert.equal(models().at(-1).contextWindow, 500000);
+    assert.equal((await session(big.json.sessionId)).session.contextWindow, "500k");
+
+    const chromium = await loadChromium("context window");
+    if (!chromium) return;
+    const browser = await launchChromium(chromium);
+    try {
+      const token = cookie.split("=")[1];
+      for (const [width, height] of [[390, 844], [1440, 900]]) {
+        const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+        await page.context().addCookies([{ name: "gm_session", value: token, url: BASE, httpOnly: true, sameSite: "Strict" }]);
+        await page.goto(BASE + "/s/" + id, { waitUntil: "domcontentloaded" });
+        await page.waitForSelector("#optbar:not([hidden])");
+        await openSessionSettings(page);
+        await page.waitForSelector("#setsheet:not([hidden])");
+        const sel = page.locator("#setsheet select[aria-label='Context window']");
+        assert.equal(await sel.inputValue(), "auto");
+        assert.deepEqual(await sel.locator("option").allTextContents(), ["Auto", "256K", "500K"]);
+        const label = await sel.evaluate((el) => el.closest(".set-group").querySelector(":scope > h2").textContent);
+        assert.equal(label, "Context");
+        await sel.selectOption("500k");
+        await page.waitForFunction(async (sid) => (await (await fetch("/api/sessions/" + sid)).json()).session?.contextWindow === "500k", id);
+        await sel.scrollIntoViewIfNeeded();
+        if (process.env.CTX_SHOTS) await page.screenshot({ path: path.join(process.env.CTX_SHOTS, width + "-context-setting.png") });
+        await sel.selectOption("auto");
+        await page.waitForFunction(async (sid) => (await (await fetch("/api/sessions/" + sid)).json()).session?.contextWindow === "auto", id);
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
   await check("consistency: spacing, radii, icons, contrast, duplicates and active states on every screen", async () => {
     const dir = project("audit");
     const made = [];
@@ -2675,6 +3168,7 @@ try {
     await idle(artAudit.json.sessionId);
     const askAudit = await api("POST", "/api/turns", { cwd: dir, prompt: "[[perm]]", permissionMode: "default", skeptic: "off" });
     await waitFor(async () => (await session(askAudit.json.sessionId)).running, 5000, "approval turn");
+    const deepFx = await deepFixtures();
     const chromium = await loadChromium("audit");
     const browser = await launchChromium(chromium);
     const found = new Map();
@@ -2855,6 +3349,23 @@ try {
           await page.locator(".qcard .q-opt").first().click();
           await scan("question");
           await api("POST", "/api/sessions/" + asked.json.sessionId + "/cancel", {});
+          for (const [name, one] of [["deep plan", deepFx.plan], ["deep running", deepFx.running], ["deep proved", deepFx.proved], ["deep blocked", deepFx.blocked]]) {
+            await page.goto(BASE + "/s/" + one.id, { waitUntil: "domcontentloaded" });
+            await showDeepCard(page);
+            await scan(name);
+            await page.locator("#deepbar .deep-item .deep-sum").nth(name === "deep plan" ? 3 : 1).click();
+            await page.waitForSelector("#deepbar .deep-item[open] .deep-body");
+            await scan(name + " row open");
+            await page.locator("#deepbar .deep-toggle").click();
+            await page.waitForSelector("#deepbar .deep-bodywrap", { state: "detached" });
+            await scan(name + " collapsed");
+            await page.locator("#deepbar .deep-toggle").click();
+          }
+          await page.goto(BASE + "/s/" + deepFx.plan.id, { waitUntil: "domcontentloaded" });
+          await showDeepCard(page);
+          await page.locator("#deepbar button", { hasText: "Edit plan" }).click();
+          await page.waitForSelector("#deepbar .deep-edit");
+          await scan("deep plan edit");
           await page.goto(BASE + "/s/" + made[0], { waitUntil: "domcontentloaded" });
           await page.waitForSelector("#optbar:not([hidden])");
           for (const [name, trigger] of [["plus", "#attach"], ["mode", "#optbar [data-mode]"], ["reason", "#optbar [data-reasoning]"], ["cog", ".opt-cog"]]) {
@@ -2880,6 +3391,7 @@ try {
       await browser.close();
     }
     await api("POST", "/api/sessions/" + askAudit.json.sessionId + "/cancel", {}).catch(() => {});
+    await stopDeepFixtures(deepFx);
     const lines = [...found.entries()].map(([key, where]) => key + "   <- " + [...where].slice(0, 4).join(" | ") + (where.size > 4 ? " +" + (where.size - 4) : "")).sort();
     assert.deepEqual(lines, [], "inconsistent:\n" + lines.join("\n"));
   });
@@ -3141,7 +3653,7 @@ try {
         assert.equal(await zip.getAttribute("download"), "bundle.zip");
         const notes = await page.locator(".msg.assistant .md-missing").evaluateAll((list) => list.map((el) => el.textContent));
         assert.equal(notes.length, 2);
-        assert.ok(notes.some((t) => /File too large to keep/.test(t) && /huge\.mp4/.test(t) && /26 MB/.test(t) && /25 MB/.test(t)), JSON.stringify(notes));
+        assert.ok(notes.some((t) => /File too large to keep/.test(t) && /huge\.mp4/.test(t) && /1\.5 GB/.test(t) && /Over the 1 GB limit/.test(t)), JSON.stringify(notes));
         assert.ok(notes.some((t) => /File moved or deleted/.test(t) && /lost/.test(t)), JSON.stringify(notes));
         assert.deepEqual(await noSideScroll(page), { page: 0, main: 0, cards: 0 }, "nothing leaves the page at " + width);
         assert.deepEqual(await paintedOverlaps(page), [], "no overlaps at " + width);
@@ -3300,26 +3812,79 @@ try {
     }
   });
 
-  await check("attach: a file over 25 MB is refused with a clear message, by the page and by the server", async () => {
+  await check("attach: a video over the old 25 MB cap goes up from the photo picker with progress, reaches the agent, and plays", async () => {
+    const chromium = await loadChromium("attach video");
+    if (!chromium) return;
+    // Synthetic: a real 2 s WebM from ffmpeg, padded with zeros to 60 MB so it is over the old cap. Players read
+    // the header for the duration, so the padding still plays as a 2 s clip.
+    const clip = path.join(attachDir, "clip.webm");
+    try {
+      execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15", "-t", "2", "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "500k", clip]);
+    } catch {
+      console.log("  (skipped: ffmpeg is missing)");
+      return;
+    }
+    fs.appendFileSync(clip, Buffer.alloc(60 * 1024 * 1024));
+    const size = fs.statSync(clip).size;
+    const dir = project("attach-video");
+    const first = await api("POST", "/api/turns", { cwd: dir, prompt: "[[say ready]]", permissionMode: "default", skeptic: "off" });
+    await idle(first.json.sessionId);
+    const browser = await launchChromium(chromium);
+    try {
+      const page = await attachPage(browser, 390, 844, "/s/" + first.json.sessionId);
+      assert.match(await page.locator("#photos").getAttribute("accept"), /video\/\*/);
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 15 * 1024 * 1024 });
+      await page.locator("#photos").setInputFiles([clip]);
+      await page.waitForFunction(() => /Uploading \d+%/.test(document.querySelector("#thumbs .filechip.busy .filechip-meta")?.textContent || ""), null, { timeout: 15000 });
+      await page.waitForFunction(() => document.querySelectorAll("#thumbs .filechip:not(.busy)").length === 1, null, { timeout: 60000 });
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      assert.equal(await page.locator("#thumbs .filechip-name").textContent(), "clip.webm");
+      assert.equal(await page.locator("#thumbs .filechip-meta").textContent(), "60 MB");
+      assert.equal(await page.locator("#thumbs .thumb").count(), 0, "a video is a file, not a shrunk photo");
+      await page.locator("#input").fill("[[say got it]] here is the clip");
+      await page.locator("#send").click();
+      await waitFor(() => fullPrompts(first.json.sessionId).length >= 2, 15000, "the prompt");
+      const copy = path.join(dir, ".grok-deck", "uploads", "clip.webm");
+      assert.equal(fs.statSync(copy).size, size, "the agent has the whole file");
+      assert.ok(fullPrompts(first.json.sessionId).at(-1).text.includes(copy));
+      const video = page.locator(".msg.user .msg-files video");
+      await video.waitFor();
+      const meta = await video.evaluate((el) => new Promise((resolve) => {
+        const done = () => resolve({ ready: el.readyState, duration: el.duration });
+        if (el.readyState >= 1) done();
+        else { el.addEventListener("loadedmetadata", done, { once: true }); el.addEventListener("error", () => resolve({ error: el.error?.code }), { once: true }); el.load(); }
+      }));
+      assert.ok(meta.ready >= 1 && Math.abs(meta.duration - 2) < 0.5, JSON.stringify(meta));
+      assert.deepEqual(await paintedOverlaps(page), [], "no overlaps");
+      await page.close();
+      await idle(first.json.sessionId);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await check("attach: a file over 1 GB is refused with a clear message, by the page and by the server", async () => {
     const chromium = await loadChromium("attach cap");
     if (!chromium) return;
     const big = path.join(attachDir, "huge.bin");
-    fs.writeFileSync(big, Buffer.alloc(26 * 1024 * 1024, 1));
+    fs.closeSync(fs.openSync(big, "w"));
+    fs.truncateSync(big, 1.5 * 1024 * 1024 * 1024); // sparse
     const browser = await launchChromium(chromium);
     try {
       const page = await attachPage(browser, 390, 844, "/new");
       await page.locator("#files").setInputFiles([big, attachSrc("notes.md")[0]]);
       await page.waitForFunction(() => document.querySelectorAll("#thumbs .filechip:not(.busy)").length === 1);
       const notice = await page.locator("#notice").textContent();
-      assert.match(notice, /huge\.bin is 26 MB, over the 25 MB limit/);
+      assert.match(notice, /huge\.bin is 1\.5 GB, over the 1 GB limit/);
       assert.deepEqual(await page.locator("#thumbs .filechip-name").allTextContents(), ["notes.md"], "the small one still attaches");
       await page.close();
     } finally {
       await browser.close();
     }
-    const refused = await fetch(BASE + "/api/uploads?name=huge.bin", { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/octet-stream" }, body: fs.readFileSync(big) });
+    const refused = await fetch(BASE + "/api/uploads?name=huge.bin", { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/octet-stream" }, body: await fs.openAsBlob(big) });
     assert.equal(refused.status, 413);
-    assert.match((await refused.json()).error, /huge\.bin is 26 MB, over the 25 MB limit/);
+    assert.match((await refused.json()).error, /huge\.bin is 1\.5 GB, over the 1 GB limit/);
     const ok = await fetch(BASE + "/api/uploads?name=ok.txt", { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/octet-stream" }, body: "fine" });
     assert.equal(ok.status, 200);
     assert.equal((await ok.json()).kind, "code");
@@ -3671,6 +4236,45 @@ try {
     }
   });
 
+  await check("deep card: the plan, a running item, all proved and a blocked item fit at 390 and 1440, light and dark (screenshots in shots/deep-proof)", async () => {
+    const fx = await deepFixtures();
+    const chromium = await loadChromium("deep card");
+    if (!chromium) return stopDeepFixtures(fx);
+    const out = path.join(SHOTS, "deep-proof");
+    fs.mkdirSync(out, { recursive: true });
+    const browser = await launchChromium(chromium);
+    try {
+      const token = cookie.split("=")[1];
+      for (const [width, height] of [[390, 844], [1440, 900]]) {
+        for (const appearance of ["dark", "light"]) {
+          const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+          await page.context().addCookies([{ name: "gm_session", value: token, url: BASE, httpOnly: true, sameSite: "Strict" }]);
+          await page.addInitScript((mode) => localStorage.setItem("gm-appearance", mode), appearance);
+          const shot = (name) => page.screenshot({ path: path.join(out, width + "x" + height + "-" + name + "-" + appearance + ".png") });
+          for (const [name, one] of [["plan", fx.plan], ["running", fx.running], ["proved", fx.proved], ["blocked", fx.blocked]]) {
+            await page.goto(BASE + "/s/" + one.id, { waitUntil: "domcontentloaded" });
+            await showDeepCard(page);
+            await page.waitForTimeout(500);
+            // The page and the card never scroll sideways, and the todo step Grok wrote is not drawn twice.
+            const sizes = await page.evaluate(() => ({ page: document.documentElement.scrollWidth - document.documentElement.clientWidth, card: document.querySelector("#deepbar").scrollWidth - document.querySelector("#deepbar").clientWidth, plan: document.querySelectorAll("#main .step.plan").length }));
+            assert.deepEqual(sizes, { page: 0, card: 0, plan: 0 }, name + " " + width + " " + JSON.stringify(sizes));
+            await shot(name);
+            if (name === "blocked" || name === "proved") {
+              await page.locator("#deepbar .deep-item .deep-sum").nth(1).click();
+              await page.locator("#deepbar .deep-item .deep-sum").nth(0).click();
+              await page.waitForTimeout(200);
+              await shot(name + "-open");
+            }
+          }
+          await page.close();
+        }
+      }
+    } finally {
+      await browser.close();
+      await stopDeepFixtures(fx);
+    }
+  });
+
   await check("consistency shots: every screen, 390 and 1440, light and dark", async () => {
     const dir = project("cons-shots");
     const rich = await api("POST", "/api/turns", {
@@ -3855,7 +4459,7 @@ try {
         assert.equal(m.head.border, "0px", where);
         assert.equal(m.panel.bg, m.panel.bgToken, "the sheet is the page colour " + where);
         // groups: small muted caps over a rounded card, in this order
-        assert.deepEqual(m.labels, ["Name", "Appearance", "Theme", "Model", "Approvals", "Skeptical review", "Usage", "Directory"], where);
+        assert.deepEqual(m.labels, ["Name", "Appearance", "Theme", "Model", "Context", "Approvals", "Skeptical review", "Usage", "Directory"], where);
         for (const label of m.labelStyle) {
           assert.equal(label.transform, "uppercase", where);
           assert.ok(label.size <= 13, where);
@@ -4093,6 +4697,78 @@ try {
           await page.waitForTimeout(200);
           await page.screenshot({ path: path.join(SHOTS, "steps-390-dark.png") });
         }
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await check("steps dropdown: toolbar in flow, failed filter, collapse-all, bounded scroll at 390 and 1440", async () => {
+    const dir = project("steps-dropdown");
+    const many = Array.from({ length: 14 }, (_, i) => "[[run echo step" + i + "]]").join("");
+    const started = await api("POST", "/api/turns", {
+      cwd: dir, prompt: many + "[[fail false]][[run echo last]][[say Done.]]", permissionMode: "default", skeptic: "off",
+    });
+    const id = started.json.sessionId;
+    await idle(id);
+    const chromium = await loadChromium("steps dropdown");
+    if (!chromium) return;
+    const browser = await launchChromium(chromium);
+    try {
+      const token = cookie.split("=")[1];
+      for (const [width, height] of [[390, 844], [1440, 900]]) {
+        const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+        await page.context().addCookies([{ name: "gm_session", value: token, url: BASE, httpOnly: true, sameSite: "Strict" }]);
+        await page.goto(BASE + "/s/" + id, { waitUntil: "domcontentloaded" });
+        await page.waitForSelector(".steps");
+        await page.locator(".steps > summary").click();
+        await page.waitForSelector(".steps[open] .steps-toolbar");
+        const m = await page.evaluate(() => {
+          const steps = document.querySelector(".steps[open]");
+          const body = steps.querySelector(".steps-body");
+          const toolbar = steps.querySelector(".steps-toolbar");
+          const summary = steps.querySelector(":scope > summary");
+          return {
+            summary: steps.querySelector(".steps-summary").textContent,
+            failedBtn: steps.querySelector(".steps-failed-btn").textContent,
+            failedHidden: steps.querySelector(".steps-failed-btn").hidden,
+            marked: steps.querySelectorAll(".steps-body > .is-failed").length,
+            total: body.children.length,
+            toolbarSticky: getComputedStyle(toolbar).position,
+            bodyMaxH: parseFloat(getComputedStyle(body).maxHeight),
+            bodyOverflow: getComputedStyle(body).overflowY,
+            summaryH: summary.getBoundingClientRect().height,
+            btnH: Math.min(...[...toolbar.querySelectorAll("button")].map((b) => b.getBoundingClientRect().height)),
+          };
+        });
+        const where = width + " " + JSON.stringify(m);
+        assert.match(m.summary, /tools/, where);
+        assert.equal(m.failedHidden, false, "failed steps are surfaced " + where);
+        assert.match(m.failedBtn, /Failed \(\d+\)/, where);
+        assert.ok(m.marked >= 1, "failed rows are marked " + where);
+        assert.equal(m.toolbarSticky, "static", "the toolbar stays in flow above the scrolling list, never over the rows " + where);
+        assert.ok(m.bodyMaxH > 100 && m.bodyOverflow === "auto", "step list is bounded and scrolls " + where);
+        assert.ok(m.summaryH >= 44 && m.btnH >= 36, "tap targets are phone-sized " + where);
+        // Failed filter: only the failed rows stay visible.
+        await page.locator(".steps-failed-btn").click();
+        const filtered = await page.evaluate(() => {
+          const body = document.querySelector(".steps[open] .steps-body");
+          return [...body.children].filter((el) => getComputedStyle(el).display !== "none").length;
+        });
+        assert.ok(filtered >= 1 && filtered < m.total, "failed filter hides the passing steps at " + width);
+        await page.locator(".steps-failed-btn").click();
+        // Collapse-all closes nested step rows.
+        const firstRow = page.locator(".steps[open] details.tool > summary").first();
+        if (await firstRow.count()) {
+          await firstRow.click();
+          await page.locator(".steps-collapse-btn").click();
+          const openNested = await page.evaluate(() => document.querySelectorAll(".steps[open] .steps-body details[open]").length);
+          assert.equal(openNested, 0, "collapse-all closes nested steps at " + width);
+        }
+        await page.locator(".steps[open]").first().evaluate((el) => el.scrollIntoView({ block: "start" }));
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: path.join(SHOTS, "steps-dropdown-" + width + ".png") });
         await page.close();
       }
     } finally {

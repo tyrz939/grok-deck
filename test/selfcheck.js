@@ -9,7 +9,7 @@ import { hostAllowedName, isAllowedIp, isPrivateLan, lanHostAllowed } from "../l
 import { contrastText, cssColor, neutralThemeColor, neutralVars, parseColors, prettifySlug, slugifyName, themeCss } from "../lib/theme.js";
 import { applyEvent, extractImages, plainText } from "../public/reduce.js";
 import { copyText } from "../public/clipboard.js";
-import { composerAction, hasComposerContent } from "../public/composer.js";
+import { composerAction, hasComposerContent, mergeDraft, swallowPairedClick } from "../public/composer.js";
 import { applyReasoning, applyReview, longRunActive, modeChoice, reasoningChoice, reasoningChipText, REVIEW_HELP } from "../public/options.js";
 import { findRefs, parseMedia, renderMarkdown, rewriteRefs } from "../public/markdown.js";
 import { accountBody, createBillingCache, parseBilling, planUsageLabel } from "../lib/billing.js";
@@ -270,10 +270,10 @@ test("tracks subagents, nested steps and their approvals", async () => {
 
 import { buildPacket, cancelDisposition, claimsDone, extractVerdict, issuesPrompt, longRunReviewOutcome, normalizeVerdict, riskSignals, shouldReview } from "../lib/skeptic.js";
 import { isCheckCommand, newProof, proofSummary, proofVerdict, trackProof } from "../lib/evidence.js";
-import { LONG_RULES, backoffMs, budgetExceeded, longrunKeyword, parseGoal, parseProgress, ranClean, stuckAction } from "../lib/longrun.js";
+import { LONG_RULES, backoffMs, budgetExceeded, checksChanged, checksHash, gateStale, longrunKeyword, parseGoal, parseProgress, ranClean, stuckAction, watchdogShouldResume } from "../lib/longrun.js";
 import { reviewerArgs } from "../lib/skeptic.js";
-import { canOpenWake, noteSubagentTokens, watchPayload } from "../lib/runner.js";
-import { clearCookie } from "../lib/auth.js";
+import { canOpenWake, cleanContextWindow, contextWindowFor, fromAcp, noteSubagentTokens, watchPayload } from "../lib/runner.js";
+import { clearCookie, readCookie } from "../lib/auth.js";
 import { resolveInside } from "../lib/sessions.js";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
@@ -359,7 +359,9 @@ test("the reviewer is dontAsk with a bash allowlist and the watch frame keeps th
   assert.ok(args.includes("--json-schema"));
   assert.ok(args.includes("Bash(git status)"));
   assert.ok(args.includes("Bash(git commit)"));
-  assert.equal(args.at(-2), "-p");
+  // The packet goes on stdin to a bare -p (last), never into argv: a "-" first or over 128 KB would break the spawn.
+  assert.equal(args.at(-1), "-p");
+  assert.equal(args.includes("review this"), false);
   const frame = watchPayload({ id: "s", what: "skeptic", review: { state: "issues", issues: [{ title: "x" }] } });
   assert.equal(frame.what, "skeptic");
   assert.equal(frame.review.state, "issues");
@@ -487,7 +489,7 @@ test("recovery: which finished turns resume, and what counts as a stall", () => 
   const base = { started: true, done: false, pending: new Map(), liveTools: new Set(), lastEventAt: 0 };
   assert.ok(isStalled(base, 10_000, 5_000, 50_000));
   assert.ok(!isStalled({ ...base, lastEventAt: 8_000 }, 10_000, 5_000, 50_000));
-  assert.ok(!isStalled({ ...base, pending: new Map([["r", {}]]) }, 10_000, 5_000, 50_000), "waiting on the user is not a stall");
+  assert.ok(!isStalled({ ...base, pending: new Map([["r", {}]]) }, 10_000, 5_000, 50_000), "waiting on John is not a stall");
   assert.ok(!isStalled({ ...base, liveTools: new Set(["t"]) }, 10_000, 5_000, 50_000), "a long tool gets the longer limit");
   assert.ok(!isStalled({ ...base, longRun: true }, 10_000, 5_000, 50_000));
   assert.ok(!isStalled({ ...base, stallKill: true }, 10_000, 5_000, 50_000), "already being restarted");
@@ -644,6 +646,18 @@ test("composer action slot: Send / Stop / Send now swap (images count as content
   assert.equal(hasComposerContent("hi", 0), true);
   assert.equal(hasComposerContent("  ", 1), true);
   assert.equal(hasComposerContent("", 2), true);
+});
+
+test("context window: auto is 500K for Deep mode and Long run, an explicit pick wins", () => {
+  assert.equal(contextWindowFor({}), 256000);
+  assert.equal(contextWindowFor({ contextWindow: "auto", ultra: true }), 500000);
+  assert.equal(contextWindowFor({ contextWindow: "auto", longRun: true }), 500000);
+  assert.equal(contextWindowFor({ contextWindow: "256k", ultra: true, longRun: true }), 256000);
+  assert.equal(contextWindowFor({ contextWindow: "500k" }), 500000);
+  assert.equal(contextWindowFor({ contextWindow: "1m" }), 256000);
+  assert.equal(cleanContextWindow("500k"), "500k");
+  assert.equal(cleanContextWindow("nope"), "auto");
+  assert.equal(cleanContextWindow(undefined, "256k"), "256k");
 });
 
 test("composer toolbar: mode priority and deep mode", () => {
@@ -910,7 +924,8 @@ test("media store: any local file a message links to is copied once, survives it
   assert.equal(media.mediaType("a".repeat(64) + ".html"), "text/plain; charset=utf-8", "a page never runs from the store");
   assert.equal(media.mediaType("a".repeat(64) + ".zip"), "application/octet-stream");
   // Over the cap: not copied, and the reference says how big it was.
-  await fs.writeFile(path.join(work, "big.mp4"), Buffer.alloc(media.MAX_FILE + 1));
+  await fs.writeFile(path.join(work, "big.mp4"), "");
+  await fs.truncate(path.join(work, "big.mp4"), media.MAX_FILE + 1); // sparse
   const big = await media.internTarget("big.mp4", session);
   assert.match(big, /^\/api\/media\/limit\?size=\d+&n=big\.mp4$/);
   assert.match(renderMarkdown("[v](" + big + ")"), /File too large to keep/);
@@ -974,6 +989,8 @@ test("attachments: files are stored, copied into the working folder, read into t
   const work = await fs.mkdtemp(path.join(os.tmpdir(), "gm-up-work-"));
   process.env.DATA_DIR = data;
   const up = await import("../lib/uploads.js?" + Date.now());
+  const media = await import("../lib/media.js");
+  const crypto = await import("node:crypto");
   assert.equal(up.cleanFileName("../../etc/pass wd?.md"), "pass wd_.md");
   assert.equal(up.cleanFileName(".hidden"), "hidden");
   const docx = makeZip({ "word/document.xml": "<w:document><w:body><w:p><w:r><w:t>Quarterly &amp; plan</w:t></w:r></w:p><w:p><w:r><w:t>Second line</w:t></w:r><w:tab/><w:r><w:t>after tab</w:t></w:r></w:p></w:body></w:document>" });
@@ -987,7 +1004,17 @@ test("attachments: files are stored, copied into the working folder, read into t
     await up.saveUpload(Buffer.from("x".repeat(30000)), "big.txt"),
   ];
   assert.deepEqual(uploads.map((u) => u.kind), ["markdown", "code", "file", "file", "file", "code"]);
-  await assert.rejects(up.saveUpload(Buffer.alloc(up.MAX_UPLOAD + 1), "huge.bin"), /over the 25 MB limit/);
+  await assert.rejects(up.saveUpload((async function* () { yield Buffer.alloc(1); })(), "huge.bin", up.MAX_UPLOAD + 1), /huge\.bin is 1 GB, over the 1 GB limit/);
+  // A stream that turns out bigger than it said is cut off at the cap, and nothing half-written is left in the store.
+  const before = await fs.readdir(path.join(data, "media")).catch(() => []);
+  await assert.rejects(media.putStream((async function* () { for (let i = 0; i < 5; i += 1) yield Buffer.alloc(10, i); })(), "bin", { limit: 25 }), (e) => e.status === 413);
+  assert.deepEqual(await fs.readdir(path.join(data, "media")), before);
+  // A big upload streams in chunks to the same hash as the bytes, and reads back whole.
+  const chunks = Array.from({ length: 40 }, (_, i) => Buffer.alloc(256 * 1024, i));
+  const streamed = await up.saveUpload((async function* () { yield* chunks; })(), "clip.webm");
+  assert.equal(streamed.id, crypto.createHash("sha256").update(Buffer.concat(chunks)).digest("hex") + ".webm");
+  assert.equal(streamed.size, 40 * 256 * 1024);
+  assert.equal(streamed.kind, "video");
   await assert.rejects(up.saveUpload(Buffer.alloc(0), "empty.txt"), /is empty/);
   const { files, block } = await up.attachFiles(uploads.map((u) => ({ id: u.id, name: u.name })), work);
   assert.equal(files.length, 6);
@@ -1210,18 +1237,23 @@ test("long run overnight: backoff escalates, budget is a hard stop, stuck nudges
   assert.equal(stuckAction(2, 0), "");
   assert.equal(stuckAction(3, 0), "nudge");
   assert.equal(stuckAction(3, 1), "nudge");
-  assert.equal(stuckAction(3, 2), "pause", "only after the nudges are exhausted does it pause for the user");
+  assert.equal(stuckAction(3, 2), "pause", "only after the nudges are exhausted does it pause for John");
   // BLOCKED is parsed as its own status (the other legitimate stop), distinct from CONTINUE.
   assert.equal(longrunKeyword("summary\nLONGRUN: BLOCKED need a key"), "BLOCKED");
 });
 
-test("skeptic cancellation: a superseding turn is normal and re-queues; the user's own cancel is visible", () => {
+test("skeptic cancellation: a superseding turn is normal and re-queues; John's own cancel is visible", () => {
   assert.deepEqual(cancelDisposition("superseded"), { superseded: true, cancelKind: "superseded" });
   assert.deepEqual(cancelDisposition("user"), { superseded: false, cancelKind: "user" });
   assert.equal(longRunReviewOutcome({ state: "cancelled", cancelKind: "superseded" }).requeue, true, "unchecked DONE must not pass");
-  assert.equal(longRunReviewOutcome({ state: "cancelled", cancelKind: "user" }).ok, true, "the user cancelling the review is his call");
+  assert.equal(longRunReviewOutcome({ state: "cancelled", cancelKind: "user" }).ok, true, "John cancelling the review is his call");
   assert.equal(longRunReviewOutcome({ state: "pass" }).ok, true);
   assert.equal(longRunReviewOutcome({ state: "issues", issues: [{ severity: "high" }] }).ok, false);
+  // A review that is still running, errored, skipped or stale for the current work never passes DONE.
+  for (const state of ["running", "error", "skipped"]) assert.equal(longRunReviewOutcome({ state }).requeue, true, state + " must requeue, never pass");
+  assert.equal(longRunReviewOutcome(null).requeue, true, "a missing review must requeue");
+  assert.equal(longRunReviewOutcome({ state: "pass", hash: "old" }, "new").requeue, true, "a stale review must requeue");
+  assert.equal(longRunReviewOutcome({ state: "pass", hash: "same" }, "same").ok, true);
 });
 
 test("long run steering: PAUSE is a status word, and the rules keep approvals and name the change", () => {
@@ -1231,6 +1263,67 @@ test("long run steering: PAUSE is a status word, and the rules keep approvals an
   assert.match(rules, /approves nothing/);
   assert.match(rules, /STEERING:/);
   assert.match(rules, /Never push/);
+});
+
+test("malformed session cookie reads as no cookie, never a throw", () => {
+  const req = (cookie) => ({ headers: { cookie } });
+  assert.equal(readCookie(req("gm_session=%E0%A4%A"), "gm_session"), "");
+  assert.equal(readCookie(req("gm_session=%zz"), "gm_session"), "");
+  assert.equal(readCookie(req("gm_session=abc%20def"), "gm_session"), "abc def");
+  assert.equal(readCookie(req("other=1"), "gm_session"), "");
+});
+
+test("failed-send draft restore merges held and newly typed content", () => {
+  const imgA = { data: "a" }; const imgB = { data: "b" };
+  const merged = mergeDraft(
+    { text: "held", images: [imgA], files: [{ id: "f1" }] },
+    { text: "typed while sending", images: [imgB, imgA], files: [{ id: "f2" }, { id: "f1" }] },
+    (a, b) => a === b || (a?.data && a.data === b?.data) || (a?.id && a.id === b?.id),
+  );
+  assert.equal(merged.text, "held\ntyped while sending");
+  assert.deepEqual(merged.images, [imgB, imgA], "attachments are the union, held ones not dropped");
+  assert.deepEqual(merged.files.map((f) => f.id), ["f2", "f1"]);
+  assert.deepEqual(mergeDraft({ text: "held", images: [], files: [] }, { text: "", images: [], files: [] }).text, "held");
+});
+
+test("a paired Send click is swallowed however long the press was", () => {
+  const state = { sendTapPending: true };
+  assert.equal(swallowPairedClick(state), true, "the click paired with a >1s pointerdown still must not send again");
+  assert.equal(state.sendTapPending, false);
+  assert.equal(swallowPairedClick(state), false, "a later unpaired click acts normally");
+  const dragged = { sendTapPending: true }; // a press dragged off Send never got its click
+  assert.equal(swallowPairedClick(dragged, 0), false, "a keyboard click after it still sends");
+  assert.equal(dragged.sendTapPending, false);
+});
+
+test("long run gate guards: stale epoch, checks snapshot and watchdog timer", () => {
+  assert.equal(gateStale("k1", "k2", false), true);
+  assert.equal(gateStale("k1", "k1", false), false);
+  assert.equal(gateStale("k1", "k1", true), true, "a running newer turn makes the gate stale");
+  const snap = { hash: checksHash(["test -f ok.txt"]) };
+  assert.equal(checksChanged(snap, ["test -f ok.txt"]), false);
+  assert.equal(checksChanged(snap, ["true"]), true, "a replaced check is a change needing approval");
+  assert.equal(checksChanged(null, ["true"]), false, "no snapshot yet is a baseline, not a change");
+  assert.equal(watchdogShouldResume({ status: "running", verifying: false, hasTimer: true, hasLiveTurn: false }), false, "a pending next() timer must not be reset by the watchdog");
+  assert.equal(watchdogShouldResume({ status: "running", verifying: true, hasTimer: false, hasLiveTurn: false }), false);
+  assert.equal(watchdogShouldResume({ status: "running", verifying: false, hasTimer: false, hasLiveTurn: false }), true);
+});
+
+test("3D viewer ceilings are enforced on parsed geometry and textures", async () => {
+  const viewer = await import("../public/model3d.js");
+  const mesh = (tris, w = 0, h = 0) => ({
+    isMesh: true,
+    geometry: { index: { count: tris * 3 } },
+    material: w ? { map: { isTexture: true, image: { width: w, height: h } } } : {},
+  });
+  const root = (children) => ({ traverse: (fn) => { fn({}); children.forEach(fn); } });
+  assert.deepEqual(viewer.modelStats(root([mesh(10)])), { triangles: 10, texturePixels: 0 });
+  assert.equal(viewer.exceedsLimits(viewer.modelStats(root([mesh(viewer.MODEL_LIMITS.triangles + 1)]))), true, "over the triangle ceiling");
+  assert.equal(viewer.exceedsLimits(viewer.modelStats(root([mesh(1, 9000, 9000)]))), true, "over the texture-pixel ceiling");
+  assert.equal(viewer.exceedsLimits(viewer.modelStats(root([mesh(100, 100, 100)]))), false);
+  const instanced = { ...mesh(1000), isInstancedMesh: true, count: 5000 };
+  assert.equal(viewer.modelStats(root([instanced])).triangles, 5000000, "an instanced mesh counts every instance");
+  assert.equal(viewer.exceedsLimits(viewer.modelStats(root([instanced]))), true);
 });
 
 test("artifacts: file events decide what counts, one version per turn, unchanged content adds nothing, the store serves only by id", async () => {
@@ -1250,7 +1343,7 @@ test("artifacts: file events decide what counts, one version per turn, unchanged
   assert.equal(art.artifactKind("/p/scripts/report.py", true), "code", "a script written whole is");
   assert.equal(art.artifactKind("/p/node_modules/x/README.md", false), "");
   assert.equal(art.artifactKind("/p/dist/index.html", false), "");
-  assert.equal(art.artifactKind("/p/.grok-deck/uploads/brief.md", false), "", "the user's own attachments are not artifacts");
+  assert.equal(art.artifactKind("/p/.grok-deck/uploads/brief.md", false), "", "John's own attachments are not artifacts");
   assert.equal(art.artifactKind("/p/app.min.js", true), "");
   assert.equal(art.artifactKind("/p/image.png", true), "", "binary types are not artifacts");
   // Titles: the document's own title, else the file name humanised.
@@ -1363,6 +1456,8 @@ test("artifacts: 3D models are the one binary kind, versioned like the rest, and
   await fs.mkdir(path.join(cwd, "node_modules"), { recursive: true });
   await fs.mkdir(path.join(cwd, ".cache"), { recursive: true });
   await fs.writeFile(path.join(cwd, "cad", "deep", "part.stl"), "solid x\nendsolid x\n");
+  // Stamped, not left to the clock: Linux takes mtime from a coarse clock that can lag Date.now(), so it failed now and then.
+  await fs.utimes(path.join(cwd, "cad", "deep", "part.stl"), new Date(since + 1000), new Date(since + 1000));
   await fs.writeFile(path.join(cwd, "cad", "notes.md"), "# not a model");
   await fs.writeFile(path.join(cwd, "node_modules", "dep.glb"), v1Bytes);
   await fs.writeFile(path.join(cwd, ".cache", "hidden.obj"), "v 0 0 0");
@@ -1383,4 +1478,202 @@ test("artifacts: 3D models are the one binary kind, versioned like the rest, and
 
   await fs.rm(data, { recursive: true, force: true });
   await fs.rm(cwd, { recursive: true, force: true });
+});
+
+// ---------- Deep proof run (lib/deep.js) ----------
+import { stripDeepBlock } from "../lib/history.js";
+import { afterFailure, attemptState, bestPlan, checkSummary, continuePrompt, counts, deepFor, doneNote, escalatePrompt, itemStatus, judgeItem, loadDeepRuns, openIndex, parseItem, parseItems, parsePlanText, planPrompt, proofFromSeq, proofText, retryPrompt, stepPrompt, unfinishedNote } from "../lib/deep.js";
+
+const codeEdit = (note = false) => ({ edit: true, note });
+const ranCmd = (command, code = 0) => ({ command, code });
+const deepItem = (over = {}) => ({ text: "Wire themes", check: "npm test", noCheck: "", state: "pending", attempts: 0, ...over });
+
+test("deep: a todo ends with its check, its no-check reason, or neither", () => {
+  assert.deepEqual(parseItem("Wire themes into cycling — check: npm test"), { text: "Wire themes into cycling", check: "npm test", noCheck: "" });
+  assert.deepEqual(parseItem("2. [ ] Add the route — check: `node --test test/route.test.js`"), { text: "Add the route", check: "node --test test/route.test.js", noCheck: "" });
+  assert.deepEqual(parseItem("Write the notes — no check: prose only"), { text: "Write the notes", check: "", noCheck: "prose only" });
+  assert.deepEqual(parseItem("- Fix a - b handling -- check: pytest -q"), { text: "Fix a - b handling", check: "pytest -q", noCheck: "" });
+  assert.deepEqual(parseItem("Decide the file layout"), { text: "Decide the file layout", check: "", noCheck: "" });
+  assert.equal(parseItem("   "), null);
+  // A check that would have to be cut off is not run at all: half a command is worse than none.
+  const huge = "node -e '" + "x".repeat(1100) + "'";
+  assert.deepEqual(parseItem("Do it — check: " + huge), { text: "Do it", check: "", noCheck: "" });
+  assert.deepEqual(parseItems([{ text: "Edited", check: huge, noCheck: "" }]), [{ text: "Edited", check: "", noCheck: "" }]);
+  assert.equal(parseItem(null), null);
+  // An em dash inside the item text is not the marker.
+  assert.equal(parseItem("Split the module — then wire it — check: npm run build").text, "Split the module — then wire it");
+});
+
+test("deep: a plan comes from Grok's todo entries, the submitted plan, or a final message, whichever names the most checks, at most 8 items", () => {
+  const entries = [{ content: "One — check: a", status: "pending" }, { content: "Two — no check: docs", status: "pending" }, { content: "", status: "pending" }];
+  assert.deepEqual(parseItems(entries).map((i) => [i.text, i.check, i.noCheck]), [["One", "a", ""], ["Two", "", "docs"]]);
+  const md = "# Plan\n\nWe will do these:\n\n1. One — check: a\n2. Two — check: b\n   - a detail line that is not an item\n\nNotes:\n- remember the cache\n";
+  assert.deepEqual(parsePlanText(md).map((i) => i.check), ["a", "b"]);
+  // No item names a check: only numbered or checkbox items count, not every bullet of prose.
+  assert.deepEqual(parsePlanText("Intro\n- remember the cache\n1. First thing\n2. Second thing\n").map((i) => i.text), ["First thing", "Second thing"]);
+  assert.deepEqual(bestPlan([], parseItems(entries), parsePlanText(md)).map((i) => i.text), ["One", "Two"], "a tie goes to the earlier list");
+  assert.deepEqual(bestPlan(parseItems([{ content: "x" }]), parsePlanText(md)).map((i) => i.check), ["a", "b"]);
+  assert.deepEqual(bestPlan([], []), []);
+  const many = Array.from({ length: 12 }, (_, i) => "Item " + i + " — check: c" + i);
+  assert.equal(parseItems(many).length, 8);
+  // An item edited on the card keeps its fields as typed.
+  assert.deepEqual(parseItems([{ text: "Edited", check: " npm test ", noCheck: "" }]), [{ text: "Edited", check: "npm test", noCheck: "" }]);
+});
+
+test("deep: the status line only counts as the last line of the reply", () => {
+  assert.deepEqual(itemStatus("Did it.\n\nITEM: DONE"), { kind: "DONE", text: "" });
+  assert.deepEqual(itemStatus("Looked.\nitem: done the notes read cleanly"), { kind: "DONE", text: "the notes read cleanly" });
+  assert.deepEqual(itemStatus("x\nITEM: BLOCKED needs the API key"), { kind: "BLOCKED", text: "needs the API key" });
+  assert.deepEqual(itemStatus("x\n**ITEM: CANCEL** "), { kind: "CANCEL", text: "" });
+  assert.equal(itemStatus("ITEM: DONE\nand then I kept talking"), null);
+  assert.equal(itemStatus("I will say ITEM: DONE when ready"), null);
+  assert.equal(itemStatus(""), null);
+});
+
+test("deep: an item is proved only by its named check, run after the last code edit, with exit 0", () => {
+  const item = deepItem();
+  const done = { kind: "DONE", text: "" };
+  assert.equal(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test")], claim: done }).state, "ok");
+  assert.deepEqual(judgeItem({ item, seq: [codeEdit(), ranCmd("cd app && npm test")], claim: done }).proof, { command: "npm test", code: 0 });
+  // An edit after the check: the check proves the old code.
+  const late = judgeItem({ item, seq: [codeEdit(), ranCmd("npm test"), codeEdit()], claim: done });
+  assert.equal(late.state, "missing");
+  assert.match(late.missing[0], /did not run after your last code edit/);
+  // A note edited after the check does not undo it.
+  assert.equal(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test"), codeEdit(true)], claim: done }).state, "ok");
+  // Failing check, a different command, a tick with nothing run, no status line.
+  assert.match(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test", 1)], claim: done }).missing[0], /exited 1 in your run/);
+  assert.match(judgeItem({ item, seq: [codeEdit(), ranCmd("npm run lint")], claim: done }).missing[0], /did not run/);
+  assert.equal(judgeItem({ item, seq: [codeEdit()], claim: done }).state, "missing");
+  assert.match(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test")], claim: null }).missing[0], /ITEM status line/);
+  // The last run of the check is the one that counts.
+  assert.equal(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test", 1), ranCmd("npm test", 0)], claim: done }).state, "ok");
+  assert.equal(judgeItem({ item, seq: [codeEdit(), ranCmd("npm test", 0), ranCmd("npm test", 1)], claim: done }).state, "missing");
+  // An item that changed no code is proved by the check alone.
+  assert.equal(judgeItem({ item, seq: [ranCmd("npm test")], claim: done }).state, "ok");
+  assert.deepEqual(proofFromSeq([codeEdit(), ranCmd("ls"), ranCmd("npm test")], "npm test").named, { command: "npm test", code: 0 });
+  assert.equal(proofFromSeq([codeEdit(), ranCmd("ls")], "npm test").any, null, "ls is not a check");
+});
+
+test("deep: an item with no check needs a real check after a code edit, or a written reason when it changed no code", () => {
+  const item = deepItem({ check: "", noCheck: "prose only" });
+  assert.deepEqual(judgeItem({ item, seq: [], claim: { kind: "DONE", text: "the notes read cleanly" } }).proof, { command: "", code: null, reason: "the notes read cleanly" });
+  assert.equal(judgeItem({ item, seq: [codeEdit(true)], claim: { kind: "DONE", text: "" } }).proof.reason, "prose only", "the plan's own reason stands in");
+  assert.match(judgeItem({ item: deepItem({ check: "", noCheck: "" }), seq: [], claim: { kind: "DONE", text: "" } }).missing[0], /reason/);
+  assert.match(judgeItem({ item, seq: [codeEdit()], claim: { kind: "DONE", text: "fine" } }).missing[0], /no check ran after the last edit/);
+  assert.equal(judgeItem({ item, seq: [codeEdit(), ranCmd("node app.js")], claim: { kind: "DONE", text: "" } }).proof.command, "node app.js");
+  assert.match(judgeItem({ item, seq: [codeEdit(), ranCmd("node app.js", 2)], claim: { kind: "DONE", text: "" } }).missing[0], /exited 2/);
+});
+
+test("deep: cancel needs a reason, blocked goes to John at once", () => {
+  assert.deepEqual(judgeItem({ item: deepItem(), seq: [], claim: { kind: "CANCEL", text: "nothing.txt never existed" } }), { state: "cancel", reason: "nothing.txt never existed" });
+  assert.equal(judgeItem({ item: deepItem(), seq: [], claim: { kind: "CANCEL", text: "" } }).state, "missing");
+  assert.deepEqual(judgeItem({ item: deepItem(), seq: [], claim: { kind: "BLOCKED", text: "needs the key" } }), { state: "blocked", reason: "needs the key" });
+});
+
+test("deep: attempts go turn, retry, escalation, then John; the gate reads proved and cancelled as closed", () => {
+  assert.deepEqual([0, 1, 2].map(attemptState), ["running", "retrying", "escalated"]);
+  assert.deepEqual([1, 2, 3].map(afterFailure), ["unproved", "unproved", "blocked"]);
+  const run = { items: [deepItem({ state: "proved" }), deepItem({ state: "unproved" }), deepItem({ state: "cancelled" }), deepItem({ state: "blocked" })] };
+  assert.equal(openIndex(run), 1);
+  assert.deepEqual(counts(run), { total: 4, proved: 1, cancelled: 1 });
+  assert.equal(unfinishedNote(run), "Unfinished: items 2 and 4 unproved");
+  assert.equal(unfinishedNote({ items: [deepItem({ state: "pending" })] }), "Unfinished: item 1 unproved");
+  assert.equal(unfinishedNote({ items: [deepItem({ state: "proved" }), deepItem({ state: "cancelled" })] }), "");
+  assert.equal(openIndex({ items: [deepItem({ state: "proved" })] }), -1);
+  assert.equal(doneNote({ items: [deepItem({ state: "proved" }), deepItem({ state: "proved" })] }, "review passed"), "2/2 proved, review passed");
+  assert.equal(doneNote(run, ""), "1/4 proved, 1 cancelled");
+});
+
+test("deep: the proof line shows the command, what it said and its exit code; the test summary comes from the run itself", () => {
+  assert.equal(proofText({ command: "npm test", code: 0, summary: "56 passed" }), "npm test → 56 passed · exit 0");
+  assert.equal(proofText({ command: "", code: null, reason: "prose only" }), "no check: prose only");
+  assert.equal(proofText(null), "");
+  assert.equal(checkSummary("ℹ tests 56\nℹ pass 56\nℹ fail 0\n"), "56 passed");
+  assert.equal(checkSummary("Tests:       3 skipped, 12 passed, 15 total"), "12 passed");
+  assert.equal(checkSummary("===== 7 passed in 0.31s ====="), "7 passed");
+  assert.equal(checkSummary("  42 passing (1s)"), "42 passed");
+  assert.equal(checkSummary("built in 2s\n\n"), "built in 2s");
+  assert.equal(checkSummary("", 0), "exit 0");
+});
+
+test("deep: step, retry, escalation and resume prompts name the item, the check, the plan and what is already proved", () => {
+  const run = { items: [deepItem({ text: "One", check: "a", state: "proved", proof: { command: "a", code: 0, summary: "3 passed" } }), deepItem({ text: "Two", check: "b" }), deepItem({ text: "Three", check: "", noCheck: "docs" })] };
+  const step = stepPrompt(run, 1);
+  assert.match(step, /^Deep mode, item 2 of 3: Two\n\n<deck-deep>\nCheck: `b`\n/);
+  assert.equal(stripDeepBlock(step), "Deep mode, item 2 of 3: Two", "the chat shows one line");
+  assert.match(step, /mark this item in_progress now and completed only after `b` passes after your last edit\. Do not start item 3\. End with ITEM: DONE, ITEM: BLOCKED <reason>, or ITEM: CANCEL <reason>/);
+  assert.match(step, /1\. \[proved\] One — check: a\n2\. \[open\] Two — check: b\n3\. \[open\] Three — no check: docs/);
+  assert.match(step, /Already proved:\n- 1\. One: a → 3 passed · exit 0/);
+  assert.match(stepPrompt(run, 2), /This item has no check command \(docs\)/);
+  const why = { missing: ["Grok Deck reran `b` and it exited 1"], output: "FAIL widget\nexpected 2 got 3" };
+  const retry = retryPrompt(run, 1, why);
+  assert.match(retry, /Missing: - Grok Deck reran `b` and it exited 1/);
+  assert.match(retry, /```\nFAIL widget\nexpected 2 got 3\n```/);
+  assert.match(retry, /This is the one retry\. Fix the cause, never the check/);
+  const escalate = escalatePrompt(run, 1, why);
+  assert.match(escalate, /grok-escalate strong "Item: Two\. Check: b\. It failed twice\./);
+  assert.match(escalate, /ITEM: BLOCKED <the exact error>/);
+  assert.match(continuePrompt(run, 1, "it was stopped"), /interrupted \(it was stopped\)/);
+  assert.match(retryPrompt(run, 1, why), /^Deep mode, item 2 of 3: Two \(retry\)\n/);
+  assert.match(planPrompt("Add a login page"), /^Add a login page\n\n<deck-deep>\nDeep mode plan turn[\s\S]*3 to 8 todos/);
+  assert.equal(stripDeepBlock(planPrompt("Add a login page")), "Add a login page");
+  assert.equal(stripDeepBlock("plain message"), "plain message");
+});
+
+test("deep: a saved run comes back after a restart: items, proofs and states kept, an item that was running resumes", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "gm-deep-"));
+  const before = process.env.DATA_DIR;
+  process.env.DATA_DIR = dir;
+  try {
+    const id = "11111111-2222-4333-8444-555555555555";
+    const proof = { command: "npm test", code: 0, summary: "56 passed", at: 1790000000000, rerun: true, output: "ok" };
+    const saved = { runs: { [id]: { id, task: "Do it", status: "running", turnKind: "item", turnItem: 1, cwd: dir, items: [{ ...deepItem({ state: "proved" }), proof }, deepItem({ text: "Two", state: "running", attempts: 1 })], startedAt: 1790000000000, hours: 12, tokens: 40e6, usedTokens: 10, note: "" }, junk: null, bad: { items: "no" } } };
+    await fsp.writeFile(path.join(dir, "deep.json"), JSON.stringify(saved));
+    await loadDeepRuns();
+    const view = deepFor(id);
+    assert.equal(view.status, "running");
+    assert.equal(view.proved, 1);
+    assert.equal(view.total, 2);
+    assert.equal(view.current, 2);
+    assert.deepEqual(view.items[0].proof, proof);
+    assert.deepEqual(view.items.map((item) => item.state), ["proved", "running"]);
+    assert.equal(view.items[1].attempts, 1);
+    assert.equal(view.running, false);
+    assert.equal(deepFor("nope"), null);
+    assert.equal(deepFor("bad"), null);
+  } finally {
+    if (before === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = before;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deep: the card's state reaches other devices through the watch stream", () => {
+  const frame = watchPayload({ id: "s", what: "deep", deep: { status: "running", total: 3 } });
+  assert.deepEqual(frame, { what: "deep", deep: { status: "running", total: 3 } });
+});
+
+test("an MCP tool's image (real Grok 1.0.92: rawOutput MCP OkayOutput with a data URL line) shows live and in history", () => {
+  // The exact update real Grok 1.0.92 sent over ACP for an MCP tool that returned a text block and a 16x16 PNG.
+  const png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IydHEmIY1TCqYfhqAACaMxgQdGu1YAAAAABJRU5ErkJggg==";
+  const update = { sessionUpdate: "tool_call_update", toolCallId: "call-1", status: "completed", rawOutput: { type: "MCP", tool_name: "red_square", server_name: "img", output: { OkayOutput: "A 16x16 red square.\ndata:image/png;base64," + png } } };
+  const ev = fromAcp(update);
+  assert.deepEqual(ev.images, [{ mime: "image/png", data: png }]);
+  assert.equal(ev.content, "A 16x16 red square.");
+  const messages = parseUpdates(
+    [
+      JSON.stringify({ params: { update: { sessionUpdate: "tool_call", toolCallId: "call-1", title: "use_tool", status: "in_progress" } } }),
+      JSON.stringify({ params: { update } }),
+    ].join("\n")
+  );
+  const tool = messages.find((message) => message.role === "tool");
+  assert.equal(tool.tool.images.length, 1);
+  assert.equal(tool.tool.images[0].data, png);
+  assert.equal(tool.tool.output, "A 16x16 red square.");
+  // Text only: the MCP text, not the JSON. A data URL inside prose is not an image, and other tools are untouched.
+  const textOnly = { ...update, rawOutput: { type: "MCP", output: { OkayOutput: "see data:image/png;base64," + png } } };
+  assert.equal(fromAcp(textOnly).images, undefined);
+  assert.equal(fromAcp(textOnly).content, "see data:image/png;base64," + png);
+  assert.deepEqual(extractImages({ type: "Bash", output: "data:image/png;base64," + png }), []);
 });

@@ -37,7 +37,7 @@ def make_home(template, home):
         with open(sb, "a") as fh:
             fh.write('read_write = ["%s"]\n' % os.path.join(home, "hook-state"))
     for f in glob.glob(os.path.join(home, "hooks", "*.json")):
-        s = open(f).read().replace("$HOME/.grok/", home + "/")
+        s = open(f).read().replace("$HOME/.grok/", home + "/").replace("${HOME}/.grok/", home + "/")
         open(f, "w").write(s)
 
 

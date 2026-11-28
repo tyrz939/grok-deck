@@ -8,6 +8,47 @@ let three = null;
 const loadThree = () => (three ||= import("./vendor/three/three-viewer.js"));
 
 export class ExternalRefs extends Error {}
+export class ModelTooLarge extends Error {
+  constructor(stats) {
+    super("too-large");
+    this.stats = stats;
+  }
+}
+// Post-parse ceilings: a model under the 2 MB file cap can still expand into far too much
+// geometry or texture memory for a phone GPU, so it is refused after parsing, and disposed.
+export const MODEL_LIMITS = { triangles: 2000000, texturePixels: 67108864 };
+export function modelStats(root) {
+  let triangles = 0;
+  let texturePixels = 0;
+  const textures = new Set();
+  root?.traverse?.((node) => {
+    const g = node.isMesh && node.geometry;
+    // An instanced mesh (EXT_mesh_gpu_instancing) draws its geometry once per instance.
+    if (g) triangles += Math.round((g.index ? g.index.count : g.attributes?.position?.count || 0) / 3) * (node.isInstancedMesh ? Math.max(1, Number(node.count) || 1) : 1);
+    for (const m of [].concat(node.material || [])) {
+      for (const value of Object.values(m || {})) {
+        if (value?.isTexture && !textures.has(value)) {
+          textures.add(value);
+          const image = value.image;
+          texturePixels += (Number(image?.width) || 0) * (Number(image?.height) || 0);
+        }
+      }
+    }
+  });
+  return { triangles, texturePixels };
+}
+export function exceedsLimits(stats, limits = MODEL_LIMITS) {
+  return (stats?.triangles || 0) > limits.triangles || (stats?.texturePixels || 0) > limits.texturePixels;
+}
+function disposeObject(root) {
+  root?.traverse?.((node) => {
+    node.geometry?.dispose?.();
+    for (const m of [].concat(node.material || [])) {
+      for (const value of Object.values(m || {})) if (value?.isTexture) value.dispose?.();
+      m.dispose?.();
+    }
+  });
+}
 
 // The external URIs a glTF document names. Anything but data: is outside the file.
 export function externalUris(json) {
@@ -69,12 +110,7 @@ async function parse(T, buffer, ext) {
 }
 
 function triangles(root) {
-  let count = 0;
-  root.traverse((node) => {
-    const g = node.isMesh && node.geometry;
-    if (g) count += Math.round((g.index ? g.index.count : g.attributes.position?.count || 0) / 3);
-  });
-  return count;
+  return modelStats(root).triangles;
 }
 
 const round = (n) => (Math.abs(n) >= 1000 ? Math.round(n) : Number(n.toPrecision(3)));
@@ -85,6 +121,11 @@ export async function mountModel(host, url, ext, info) {
   const res = await fetch(url);
   if (!res.ok) throw new Error("gone");
   const object = await parse(T, await res.arrayBuffer(), ext);
+  const stats = modelStats(object);
+  if (exceedsLimits(stats)) {
+    disposeObject(object);
+    throw new ModelTooLarge(stats);
+  }
 
   const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
   renderer.outputColorSpace = T.SRGBColorSpace;
@@ -158,10 +199,7 @@ export async function mountModel(host, url, ext, info) {
     dispose() {
       watch.disconnect();
       controls.dispose();
-      object.traverse((node) => {
-        node.geometry?.dispose?.();
-        for (const m of [].concat(node.material || [])) m.dispose?.();
-      });
+      disposeObject(object);
       renderer.dispose();
       renderer.forceContextLoss?.();
       canvas.remove();

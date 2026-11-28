@@ -3,7 +3,7 @@ import { docBody, hydrateEmbeds, sizeText } from "./embeds.js";
 import { artifactCard, createArtifactPanel } from "./artifacts.js";
 import { applyEvent } from "./reduce.js";
 import { copyText } from "./clipboard.js";
-import { composerAction, hasComposerContent } from "./composer.js";
+import { composerAction, hasComposerContent, mergeDraft, swallowPairedClick } from "./composer.js";
 import { applyReasoning, applyReview, longRunActive, modeChoice, reasoningChoice, reasoningChipParts, REVIEW_HELP } from "./options.js";
 
 const EFFORTS = [
@@ -80,7 +80,7 @@ const app = {
   es: null,
   quietClose: false,
   sending: false,
-  draft: { cwd: "", model: "grok-4.7", effort: "high", permissionMode: "default", ultra: false, plan: false, longRun: false, longHours: 12 },
+  draft: { cwd: "", model: "grok-4.7", effort: "high", permissionMode: "default", ultra: false, contextWindow: "auto", plan: false, longRun: false, longHours: 12 },
   images: [],
   files: [],
   imageRoute: "",
@@ -121,7 +121,7 @@ function noteRoute(key) {
   clearImages();
 }
 
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_FILE_BYTES = 1024 * 1024 * 1024; // the server checks this again (lib/uploads.js)
 const MAX_FILES = 8;
 const FILE_ICON = { pdf: "doc", markdown: "doc", code: "code", video: "video", audio: "audio" };
 
@@ -149,13 +149,14 @@ function renderThumbs() {
     name.textContent = file.name;
     const meta = document.createElement("span");
     meta.className = "filechip-meta";
-    meta.textContent = file.status === "uploading" ? "Uploading" : sizeText(file.size);
+    meta.textContent = file.status === "uploading" ? uploadLabel(file) : sizeText(file.size);
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "icon-btn filechip-x";
     remove.setAttribute("aria-label", "Remove " + file.name);
     remove.append(lineIcon("x"));
     remove.addEventListener("click", () => {
+      file.xhr?.abort();
       app.files = app.files.filter((item) => item !== file);
       renderThumbs();
       growInput();
@@ -251,19 +252,44 @@ function prepareImage(file) {
   });
 }
 
+// What an uploading chip says: the share sent, once there is one worth showing.
+function uploadLabel(file) {
+  const pct = file.size ? Math.floor((file.sent || 0) / file.size * 100) : 0;
+  return pct > 0 && pct < 100 ? "Uploading " + pct + "%" : "Uploading";
+}
+
+// XHR, not fetch: fetch cannot report how much of a large video has gone up, and the chip should show it.
+function postFile(entry, file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    entry.xhr = xhr;
+    xhr.open("POST", "/api/uploads?name=" + encodeURIComponent(entry.name));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (event) => {
+      entry.sent = event.loaded;
+      const meta = [...thumbs.querySelectorAll(".filechip")].find((chip) => chip.dataset.name === entry.name)?.querySelector(".filechip-meta");
+      if (meta) meta.textContent = uploadLabel(entry);
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, data });
+    };
+    xhr.onerror = () => reject(new Error("Upload failed. Check the connection and try again."));
+    xhr.onabort = () => reject(Object.assign(new Error("cancelled"), { cancelled: true }));
+    xhr.send(file);
+  });
+}
+
 async function uploadFile(file) {
-  const entry = { name: file.name || "file", size: file.size, kind: "file", status: "uploading", id: "" };
+  const entry = { name: file.name || "file", size: file.size, kind: "file", status: "uploading", id: "", sent: 0 };
   app.files.push(entry);
   renderThumbs();
   paintSend();
   try {
-    const res = await fetch("/api/uploads?name=" + encodeURIComponent(entry.name), {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: file,
-      credentials: "same-origin",
-    });
-    const data = await res.json().catch(() => ({}));
+    const res = await postFile(entry, file);
+    const data = res.data;
     if (res.status === 401) {
       app.files = app.files.filter((item) => item !== entry);
       closeStream();
@@ -271,10 +297,10 @@ async function uploadFile(file) {
       return;
     }
     if (!res.ok) throw new Error(data.error || "Upload failed");
-    Object.assign(entry, { id: data.id, kind: data.kind, name: data.name, size: data.size, status: "ready" });
+    Object.assign(entry, { id: data.id, kind: data.kind, name: data.name, size: data.size, status: "ready", xhr: null });
   } catch (error) {
     app.files = app.files.filter((item) => item !== entry);
-    setNotice(entry.name + " could not be attached: " + (error.message || "upload failed"));
+    if (!error.cancelled) setNotice(entry.name + " could not be attached: " + (error.message || "upload failed"));
   }
   renderThumbs();
   growInput();
@@ -525,7 +551,7 @@ function paintPlus() {
   const attention = auto || (chat && app.bypass);
   attachBtn.classList.toggle("flag-wait", !desktopMenu && waiting);
   attachBtn.classList.toggle("flag-auto", !desktopMenu && !waiting && attention);
-  attachBtn.setAttribute("aria-label", desktopMenu ? "Add photo" : "Menu");
+  attachBtn.setAttribute("aria-label", desktopMenu ? "Add photo or video" : "Menu");
   const menu = document.querySelector(".side-menu");
   if (menu) {
     menu.classList.toggle("flag-wait", desktopMenu && waiting);
@@ -723,6 +749,18 @@ function bareField(field, label) {
   return field;
 }
 
+// The context window select, shared by the session and new-session sheets. Grok Deck applies it at the next turn.
+const CONTEXT_WINDOW_OPTIONS = [["auto", "Auto"], ["256k", "256K"], ["500k", "500K"]];
+function contextWindowControls(value, onChange) {
+  const el = select(CONTEXT_WINDOW_OPTIONS, value || "auto");
+  el.setAttribute("aria-label", "Context window");
+  el.addEventListener("change", () => onChange(el.value));
+  const note = document.createElement("p");
+  note.className = "mode-note";
+  note.textContent = "Auto picks 500K while Deep or Long run is on, 256K otherwise. A bigger window compacts less, but every turn re-sends it and costs more Grok usage.";
+  return [bareField(field("Context window", el), "Context window"), note];
+}
+
 function buildSettings(id, session) {
   const save = async (patch) => {
     try {
@@ -766,6 +804,7 @@ function buildSettings(id, session) {
     settingsGroup("Appearance", appearanceControl()),
     settingsGroup("Theme", themeGrid),
     settingsGroup("Model", bareField(modelField, "Model")),
+    settingsGroup("Context", ...contextWindowControls(session.contextWindow, (contextWindow) => save({ contextWindow }))),
     settingsGroup("Approvals", bareField(permField, "Permission"), modeNote, autoBox),
     settingsGroup("Skeptical review", skepticSessionBlock(id, session)),
     settingsGroup("Usage", usage),
@@ -815,6 +854,8 @@ function openWatch(id) {
       paintQueue();
     } else if (msg.what === "skeptic") {
       paintSkeptic(msg.review);
+    } else if (msg.what === "deep") {
+      paintDeep(msg.deep);
     } else if (msg.what === "prefs") {
       try {
         const data = await api("/api/sessions/" + id);
@@ -869,6 +910,8 @@ function syncSettingsUi() {
   if (mode && s.permissionMode) mode.value = s.permissionMode;
   if (skepticMode && s.skeptic) skepticMode.value = s.skeptic;
   if (skepticLoop && s.skepticLoop) skepticLoop.value = s.skepticLoop;
+  const ctxWin = setsheet.querySelector("select[aria-label='Context window']");
+  if (ctxWin && s.contextWindow) ctxWin.value = s.contextWindow;
   const ultra = setsheet.querySelector(".switch:not(.plan-switch) input");
   if (ultra) ultra.checked = !!s.ultra;
   const planIn = setsheet.querySelector(".plan-switch input");
@@ -1318,10 +1361,59 @@ function groupNode(id) {
   chev.className = "chev";
   chev.append(lineIcon("chevron"));
   summary.append(count, chev);
+  // A scan toolbar for long step lists: what kind of steps these are, a failed-only filter,
+  // and one control that collapses every nested step again.
+  const toolbar = document.createElement("div");
+  toolbar.className = "steps-toolbar";
+  const summaryText = document.createElement("span");
+  summaryText.className = "steps-summary";
+  const failedBtn = document.createElement("button");
+  failedBtn.type = "button";
+  failedBtn.className = "steps-tool steps-failed-btn";
+  failedBtn.textContent = "Failed";
+  failedBtn.setAttribute("aria-pressed", "false");
+  failedBtn.addEventListener("click", () => {
+    const body = node.querySelector(".steps-body");
+    const on = body.dataset.filter !== "failed";
+    body.dataset.filter = on ? "failed" : "";
+    failedBtn.classList.toggle("on", on);
+    failedBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  const collapseBtn = document.createElement("button");
+  collapseBtn.type = "button";
+  collapseBtn.className = "steps-tool steps-collapse-btn";
+  collapseBtn.textContent = "Collapse all";
+  collapseBtn.addEventListener("click", () => {
+    node.querySelectorAll(".steps-body details[open]").forEach((el) => { el.open = false; });
+    const body = node.querySelector(".steps-body");
+    body.dataset.filter = "";
+    failedBtn.classList.remove("on");
+    failedBtn.setAttribute("aria-pressed", "false");
+  });
+  toolbar.append(summaryText, failedBtn, collapseBtn);
   const body = document.createElement("div");
   body.className = "steps-body";
-  node.append(summary, body);
+  node.append(summary, toolbar, body);
   return node;
+}
+
+// Scan-friendly breakdown of one step group, e.g. "4 tools · 2 thinking · 1 earlier message".
+export function stepsSummary(items, folded) {
+  const kinds = { tool: 0, thought: 0, plan: 0, note: 0, earlier: 0 };
+  for (const m of items || []) {
+    if (folded?.has(m)) kinds.earlier += 1;
+    else if (m.role === "tool") kinds.tool += 1;
+    else if (m.role === "thought") kinds.thought += 1;
+    else if (m.role === "plan") kinds.plan += 1;
+    else kinds.note += 1;
+  }
+  const parts = [];
+  if (kinds.tool) parts.push(kinds.tool + (kinds.tool === 1 ? " tool" : " tools"));
+  if (kinds.thought) parts.push(kinds.thought + " thinking");
+  if (kinds.plan) parts.push(kinds.plan + (kinds.plan === 1 ? " plan" : " plans"));
+  if (kinds.note) parts.push(kinds.note + (kinds.note === 1 ? " note" : " notes"));
+  if (kinds.earlier) parts.push(kinds.earlier + " earlier");
+  return parts.join(" · ");
 }
 
 const MAX_SUBAGENTS = 4;
@@ -1541,8 +1633,17 @@ function syncList(messages, prefix, keep, nested) {
       if (body.children[index] !== child) body.insertBefore(child, body.children[index] || null);
     });
     while (body.children.length > group.nodes.length) body.lastElementChild.remove();
-    const failed = group.items.filter((m) => m.tool && (m.tool.status === "failed" || m.tool.status === "denied")).length;
+    const failedItems = new Set(group.items.filter((m) => m.tool && (m.tool.status === "failed" || m.tool.status === "denied")));
+    const failed = failedItems.size;
+    group.nodes.forEach((child, i) => child.classList?.toggle("is-failed", failedItems.has(group.items[i])));
     node.querySelector(".steps-count").textContent = stepsLabel(group.items, earlier);
+    const toolbar = node.querySelector(".steps-toolbar");
+    if (toolbar) {
+      toolbar.querySelector(".steps-summary").textContent = stepsSummary(group.items, earlier);
+      const failedBtn = toolbar.querySelector(".steps-failed-btn");
+      failedBtn.hidden = !failed;
+      failedBtn.textContent = "Failed (" + failed + ")";
+    }
     node.classList.toggle("has-failed", failed > 0);
     keep.add(node);
     top.push(node);
@@ -1614,7 +1715,8 @@ function artifactsByTurn(messages) {
 }
 
 function syncDom() {
-  const messages = app.streamState.messages;
+  // While a Deep run exists its card is the plan; Grok's own todo step would show the same list twice.
+  const messages = app.deep ? app.streamState.messages.filter((message) => message.role !== "plan") : app.streamState.messages;
   domExisting = new Map([...main.querySelectorAll("[data-mid]")].map((node) => [node.dataset.mid, node]));
   const keep = new Set();
   const top = syncList(messages, "", keep, false);
@@ -2124,6 +2226,7 @@ function onStreamEvent(ev) {
     paintAutoSettings();
   }
   if (ev.type === "longrun") paintLongRun(ev.run);
+  if (ev.type === "deep") paintDeep(ev.run);
   if (ev.type === "artifact") {
     noteArtifact(ev.artifact);
     return;
@@ -2203,6 +2306,7 @@ async function reloadSettled() {
     app.loops = data.loops || [];
     paintQueue();
     paintLongRun(data.longRun);
+    paintDeep(data.deep);
     paintSkeptic(data.skeptic);
     app.stick = true;
     await loadArtifacts(id);
@@ -2627,6 +2731,7 @@ function sessionMain(session, prefix) {
 
 async function renderList(token) {
   paintLongRun(null);
+  paintDeep(null);
   noteRoute("list");
   closeStream();
   app.sessionId = null;
@@ -2752,6 +2857,7 @@ async function renderList(token) {
 
 async function renderNew(token) {
   paintLongRun(null);
+  paintDeep(null);
   paintSkeptic(null);
   noteRoute("new");
   closeStream();
@@ -2879,6 +2985,7 @@ function backButton() {
 
 async function renderChat(token, id) {
   paintLongRun(null);
+  if (app.sessionId !== id) paintDeep(null);
   if (app.sessionId !== id) app.justDone = false;
   noteRoute("chat:" + id);
   const chatMeta = document.getElementById("chat-meta");
@@ -2912,6 +3019,7 @@ async function renderChat(token, id) {
   app.session = data.session;
   app.queue = data.queue || [];
   paintLongRun(data.longRun);
+  paintDeep(data.deep);
   paintSkeptic(data.skeptic);
   loadSkepticDefaults();
   applyCurrentTheme();
@@ -2991,6 +3099,7 @@ async function sendPrompt(prompt, images, files) {
     body.effort = app.draft.effort;
     body.permissionMode = app.draft.permissionMode;
     body.ultra = !!app.draft.ultra;
+    body.contextWindow = app.draft.contextWindow || "auto";
     body.plan = !!app.draft.plan;
     body.theme = app.draft.theme || "";
     if (app.draft.longRun) body.longRun = { hours: app.draft.longHours || 12 };
@@ -3020,13 +3129,15 @@ function clearComposerForSend() {
   growInput();
   paintSend();
   return () => {
-    if (input.value) return;
-    input.value = held.text;
-    if (!app.images.length && !app.files.length) {
-      app.images = held.images;
-      app.files = held.files;
-      renderThumbs();
-    }
+    const merged = mergeDraft(
+      held,
+      { text: input.value, images: app.images, files: app.files },
+      (a, b) => a === b || (a?.data && a.data === b?.data) || (a?.id && a.id === b?.id),
+    );
+    input.value = merged.text;
+    app.images = merged.images;
+    app.files = merged.files;
+    renderThumbs();
     growInput();
     paintSend();
   };
@@ -3588,8 +3699,8 @@ function openDraftSettings() {
     settingsGroup("Appearance", appearanceControl()),
     settingsGroup("Theme", themeGrid),
     settingsGroup("Model", bareField(labeled("Model"), "Model")),
-    settingsGroup("Approvals", bareField(labeled("Permission"), "Permission"), prefs.querySelector(":scope > .mode-note")),
-    settingsGroup("Context", note)
+    settingsGroup("Context", ...contextWindowControls(app.draft.contextWindow, (value) => { app.draft.contextWindow = value; }), note),
+    settingsGroup("Approvals", bareField(labeled("Permission"), "Permission"), prefs.querySelector(":scope > .mode-note"))
   );
   setsheet.replaceChildren(panel);
   setsheet.hidden = false;
@@ -4025,7 +4136,7 @@ sheet.addEventListener("click", (event) => {
 async function menuItems() {
   const chat = route().name === "chat";
   const items = [
-    { label: "Add photo", icon: "photo", run: () => { closeSheet(); photos.click(); } },
+    { label: "Add photo or video", icon: "photo", run: () => { closeSheet(); photos.click(); } },
     { label: "Choose file", icon: "file", run: () => { closeSheet(); filePick.click(); } },
     { label: "Skills", icon: "sparkle", run: () => openSkills("", attachBtn) },
   ];
@@ -4411,12 +4522,8 @@ async function sendNowFromComposer() {
       permissionMode: app.session?.permissionMode,
       ultra: !!app.session?.ultra,
     };
-    const saved = await api("/api/sessions/" + app.sessionId + "/queue", { method: "POST", body: JSON.stringify(body) });
+    const saved = await api("/api/sessions/" + app.sessionId + "/queue/now", { method: "POST", body: JSON.stringify(body) });
     app.queue = saved.queue || [];
-    if (saved.id) {
-      const now = await api("/api/sessions/" + app.sessionId + "/queue/" + saved.id + "/now", { method: "POST", body: "{}" });
-      app.queue = now.queue || [];
-    }
     paintQueue();
   } catch (error) {
     restoreComposer();
@@ -4434,12 +4541,12 @@ async function sendNowFromComposer() {
 // on the first tap; preventDefault keeps the field focused, so the keyboard and layout stay put, and the
 // click that follows is swallowed below so nothing sends twice. Keyboard and programmatic clicks get no
 // pointerdown and still use the click/form-submit path. Running turns keep their Stop / Send now split.
-let sendTapAt = 0;
+const sendTap = { sendTapPending: false };
 sendBtn.addEventListener("pointerdown", (event) => {
   if (sendBtn.disabled || app.sending) return;
   if (event.pointerType === "mouse" && event.button !== 0) return;
   event.preventDefault();
-  sendTapAt = Date.now();
+  sendTap.sendTapPending = true;
   if (!app.running || route().name !== "chat") {
     composer.requestSubmit();
     return;
@@ -4448,9 +4555,12 @@ sendBtn.addEventListener("pointerdown", (event) => {
   else sendNowFromComposer();
 });
 
+sendBtn.addEventListener("pointercancel", () => {
+  sendTap.sendTapPending = false; // a press taken over by a scroll gets no click
+});
+
 sendBtn.addEventListener("click", (event) => {
-  if (sendTapAt && Date.now() - sendTapAt < 1000) {
-    sendTapAt = 0;
+  if (swallowPairedClick(sendTap, event.detail)) {
     event.preventDefault();
     return;
   }
@@ -5105,7 +5215,7 @@ function setLongOpen(open) {
 const LONG_LABELS = { running: "Running", paused: "Paused", done: "Done", blocked: "Blocked", budget: "Hit budget", stalled: "Stalled", stopped: "Stopped" };
 function longSub(lr) {
   const steering = lr.steering;
-  if (lr.status === "running" && lr.waitingOnUser) return "Waiting for your approval. The run resumes when you answer; nothing is auto-approved.";
+  if (lr.status === "running" && lr.waitingOnJohn) return "Waiting for your approval. The run resumes when you answer; nothing is auto-approved.";
   if (lr.status === "running" && steering?.state === "replying") return "Steering with your message. The run resumes after.";
   if (lr.status !== "running") return lr.note || "";
   if (steering?.state === "done" && steering.changed && Date.now() - steering.at < 10 * 60000) return "Resumed the goal. Changed: " + steering.changed;
@@ -5163,7 +5273,7 @@ function longBody(lr) {
       longRow("Changed", steering.state === "replying" ? "" : steering.changed, steering.state === "replying" ? "Grok is replying, then resumes" : "Nothing named"),
     ));
   }
-  if (lr.waitingOnUser) {
+  if (lr.waitingOnJohn) {
     body.append(longGroup("Needs you", longRow("Approval", "Waiting for your answer below. The run is paused on this, not stalled, and resumes when you answer.", "")));
   }
   body.append(longGroup(
@@ -5179,6 +5289,12 @@ function longBody(lr) {
   if (!goalRows.length) goalRows.push(longRow("Goal", "", board.hasGoal ? "No checklist in GOAL.md" : "GOAL.md comes with the first turn"));
   body.append(longGroup("Goal", ...goalRows));
   body.append(longGroup("Checks", ...(checkRows.length ? checkRows : [longRow("Checks", "", "No ## Checks in GOAL.md yet")])));
+  if (lr.checksChange?.changed) {
+    const warn = longGroup("Checks changed", longRow("Was", (lr.checksChange.snapshot || []).join("; "), ""), longRow("Now", (lr.checksChange.current || []).join("; "), ""));
+    const approve = button("Approve new checks", async () => { await longRunAction("approve-checks", { hash: lr.checksChange.hash }); }, "lr-act checks-approve");
+    warn.append(approve);
+    body.append(warn);
+  }
   const elapsed = Date.now() - (lr.startedAt || Date.now());
   const used = (lr.usedTokens || 0) + (lr.skepticTokens || 0);
   body.append(longGroup(
@@ -5254,6 +5370,262 @@ async function longRunAction(action, extra = {}) {
   }
 }
 setInterval(() => { if (app.longRun?.status === "running") paintLongRun(); }, 15000);
+
+// ---------- Deep proof run ----------
+// Grok's todo list is the plan; Grok Deck sends one turn per item and accepts an item only with proof (lib/deep.js).
+// One card above the composer: a header (state, current item, Pause/Resume/Approve, Stop) over one row per item, each
+// with its proof line. A row opens to the check output Grok Deck captured. Grok's own todo step is hidden while a run exists.
+const deepbar = document.getElementById("deepbar");
+const DEEP_OPEN_KEY = "deck.deep.open";
+const DEEP_LIVE = new Set(["planning", "awaiting", "running", "paused", "blocked"]);
+const DEEP_LABELS = { planning: "Planning", awaiting: "Plan ready", running: "Running", paused: "Paused", blocked: "Blocked", done: "Done", unfinished: "Unfinished", stopped: "Stopped", budget: "Hit budget" };
+const DEEP_ICONS = { pending: "minus", running: "progress", retrying: "reset", escalated: "bolt", proved: "check", unproved: "x", blocked: "x", cancelled: "minus" };
+const DEEP_STATES = { pending: "Pending", running: "Running", retrying: "Retrying", escalated: "Escalated", proved: "Proved", unproved: "Unproved", blocked: "Blocked", cancelled: "Cancelled" };
+app.deepItemsOpen = new Set();
+function deepOpen(run) {
+  try {
+    const saved = localStorage.getItem(DEEP_OPEN_KEY);
+    if (saved === "1" || saved === "0") return saved === "1";
+  } catch {
+    // private mode: fall back to the default
+  }
+  return DEEP_LIVE.has(run.status);
+}
+function setDeepOpen(open) {
+  try {
+    localStorage.setItem(DEEP_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // private mode keeps the visit
+  }
+  paintDeep();
+}
+function deepTime(at) {
+  return at ? new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+}
+function deepProofLine(item) {
+  const proof = item.proof;
+  if (!proof) return "";
+  if (!proof.command && !proof.rerun) return "no check: " + (proof.reason || item.noCheck || "");
+  const bits = [proof.command + " → " + (proof.summary || "exit " + proof.code), "exit " + proof.code];
+  if (proof.at) bits.push(deepTime(proof.at));
+  return bits.join(" · ");
+}
+function deepTitle(run) {
+  const label = DEEP_LABELS[run.status] || run.status;
+  if (run.status === "planning") return "Deep · planning";
+  if (run.status === "awaiting") return "Deep · plan ready" + (run.items.length ? " · " + run.items.length + (run.items.length === 1 ? " item" : " items") : "");
+  if (run.status === "running" && run.current) return "Deep · item " + run.current + " of " + run.total + " · " + run.proved + " proved";
+  if (run.status === "done") return "Deep · " + run.proved + "/" + run.total + " proved" + (run.cancelled ? " · " + run.cancelled + " cancelled" : "");
+  return "Deep · " + label.toLowerCase() + " · " + run.proved + " of " + run.total + " proved";
+}
+function deepSub(run) {
+  if (run.waitingOnJohn) return "Waiting for your approval. The run resumes when you answer.";
+  if (run.steering?.state === "replying") return "Steering with your message. The run resumes after.";
+  if (run.status === "planning") return run.note || "Read-only until you approve the plan";
+  if (run.status === "awaiting") return run.note || "Approve the plan to start";
+  if (run.status === "running") {
+    const now = run.items.find((item) => item.n === run.current);
+    return run.note || (now ? "Now: " + now.text : "Working");
+  }
+  return run.note || "";
+}
+function deepRow(item) {
+  const row = document.createElement("details");
+  row.className = "deep-item";
+  row.dataset.state = item.state;
+  row.dataset.n = String(item.n);
+  row.open = app.deepItemsOpen.has(item.n);
+  row.addEventListener("toggle", () => {
+    if (row.open) app.deepItemsOpen.add(item.n);
+    else app.deepItemsOpen.delete(item.n);
+  });
+  const sum = document.createElement("summary");
+  sum.className = "deep-sum";
+  const text = document.createElement("span");
+  text.className = "deep-text";
+  text.textContent = item.text;
+  const status = document.createElement("span");
+  status.className = "deep-status";
+  status.textContent = DEEP_STATES[item.state] || item.state;
+  sum.append(lineIcon(DEEP_ICONS[item.state] || "minus"), text, status);
+  const proof = deepProofLine(item);
+  const tokens = item.tokens ? kTokens(item.tokens) + " tok" : "";
+  const line = document.createElement("span");
+  if (proof) {
+    line.className = "deep-line deep-proof";
+    line.textContent = proof + (tokens ? " · " + tokens : "");
+  } else if (item.reason && item.state !== "proved") {
+    line.className = "deep-line deep-reason";
+    line.textContent = item.reason;
+  } else {
+    line.className = "deep-line deep-check";
+    line.textContent = item.check ? "check: " + item.check : item.noCheck ? "no check: " + item.noCheck : "no check named";
+  }
+  sum.append(line);
+  const body = document.createElement("div");
+  body.className = "deep-body";
+  const out = item.output || item.proof?.output;
+  // The proof line (or the reason) is already in the row; the body adds what it left out.
+  if (item.check && item.state !== "proved") body.append(deepKv("Check", item.check, true));
+  if (item.attempts) body.append(deepKv("Failed attempts", String(item.attempts)));
+  if (tokens && !proof) body.append(deepKv("Tokens", tokens));
+  if (item.todo) body.append(deepKv("Grok's todo", item.todo.replace("_", " ")));
+  if (out) {
+    const pre = document.createElement("pre");
+    pre.className = "deep-out";
+    pre.textContent = out;
+    body.append(pre);
+  } else if (!body.children.length) body.append(deepKv("Output", item.state === "pending" ? "Nothing has run for this item yet" : "Nothing ran for this item"));
+  row.append(sum, body);
+  return row;
+}
+function deepKv(label, value, code) {
+  const row = document.createElement("div");
+  row.className = "deep-kv";
+  const k = document.createElement("span");
+  k.className = "deep-k";
+  k.textContent = label;
+  const v = document.createElement(code ? "code" : "span");
+  v.className = "deep-v";
+  v.textContent = value;
+  row.append(k, v);
+  return row;
+}
+function deepEditText(run) {
+  return run.items.map((item) => item.text + (item.check ? " — check: " + item.check : item.noCheck ? " — no check: " + item.noCheck : "")).join("\n");
+}
+function deepBody(run) {
+  const body = document.createElement("div");
+  body.className = "deep-bodywrap";
+  const editing = run.status === "awaiting" && app.deepEditing;
+  if (run.status === "awaiting") {
+    const note = document.createElement("p");
+    note.className = "deep-note";
+    note.textContent = run.items.length ? "Grok Deck runs each item's check itself, in the working folder, and accepts the item only if it passes. Edit an item or its check before you approve." : run.note;
+    body.append(note);
+  }
+  if (editing) {
+    const area = document.createElement("textarea");
+    area.className = "deep-edit";
+    area.setAttribute("aria-label", "Plan items");
+    area.rows = Math.min(10, Math.max(4, run.items.length + 1));
+    area.value = app.deepDraft ?? deepEditText(run);
+    area.addEventListener("input", () => { app.deepDraft = area.value; });
+    body.append(area);
+    const row = document.createElement("div");
+    row.className = "deep-actions";
+    row.append(
+      button("Approve edited plan", () => deepAction("approve", { items: (app.deepDraft ?? area.value).split("\n").filter((line) => line.trim()) }), "deep-act primary"),
+      button("Cancel edit", () => { app.deepEditing = false; app.deepDraft = null; paintDeep(); }, "deep-act"),
+    );
+    body.append(row);
+  } else {
+    const list = document.createElement("div");
+    list.className = "deep-items";
+    for (const item of run.items) list.append(deepRow(item));
+    if (run.items.length) body.append(list);
+    if (run.status === "awaiting" && run.items.length) {
+      const row = document.createElement("div");
+      row.className = "deep-actions";
+      row.append(button("Edit plan", () => { app.deepEditing = true; app.deepDraft = null; paintDeep(); }, "deep-act"));
+      body.append(row);
+    }
+  }
+  const facts = [];
+  if (run.review) facts.push(["Review", run.review.state === "passed" ? "Passed" : run.review.state === "off" ? "Off" : run.review.state === "running" ? "Running" : run.review.state === "issues" ? "Found issues: " + run.review.note : "Did not finish: " + run.review.note]);
+  if (run.status !== "awaiting" && run.status !== "planning") {
+    facts.push(["Time", hoursText(Date.now() - (run.startedAt || Date.now())) + " of " + run.hours + "h"]);
+    facts.push(["Tokens", bigTokens(run.usedTokens) + " of " + bigTokens(run.tokens)]);
+  }
+  if (facts.length) {
+    const group = document.createElement("div");
+    group.className = "deep-facts";
+    for (const [k, v] of facts) group.append(deepKv(k, v));
+    body.append(group);
+  }
+  return body;
+}
+function paintDeep(run) {
+  const had = !!app.deep;
+  if (run !== undefined) {
+    app.deep = run || null;
+    if (!run || run.status !== "awaiting") {
+      app.deepEditing = false;
+      app.deepDraft = null;
+    }
+  }
+  const deep = app.deep;
+  const steerHint = "Steer the Deep run";
+  const askHint = "Ask for a different plan";
+  const live = !!deep && route().name === "chat";
+  const want = !live ? "" : deep.status === "awaiting" ? askHint : DEEP_LIVE.has(deep.status) ? steerHint : "";
+  if (want && input.placeholder === "Message") input.placeholder = want;
+  else if (!want && (input.placeholder === steerHint || input.placeholder === askHint)) input.placeholder = "Message";
+  else if (want && (input.placeholder === steerHint || input.placeholder === askHint)) input.placeholder = want;
+  if (had !== !!app.deep && app.streamState?.messages && route().name === "chat") syncDom();
+  if (!deepbar) return;
+  if (!deep || route().name !== "chat") {
+    deepbar.hidden = true;
+    deepbar.replaceChildren();
+    return;
+  }
+  const open = deepOpen(deep);
+  const keepScroll = deepbar.querySelector(".deep-bodywrap")?.scrollTop || 0;
+  deepbar.hidden = false;
+  deepbar.dataset.status = deep.status;
+  deepbar.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "deep-top";
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "deep-toggle";
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  toggle.setAttribute("aria-controls", "deepbar-body");
+  toggle.addEventListener("click", () => setDeepOpen(!deepOpen(deep)));
+  const dot = document.createElement("span");
+  dot.className = "deep-dot";
+  const words = document.createElement("span");
+  words.className = "deep-words";
+  const title = document.createElement("span");
+  title.className = "deep-title";
+  title.textContent = deepTitle(deep);
+  const sub = document.createElement("span");
+  sub.className = "deep-sub";
+  sub.textContent = deepSub(deep);
+  words.append(title, sub);
+  const meta = document.createElement("span");
+  meta.className = "deep-meta";
+  meta.textContent = deep.usedTokens ? bigTokens(deep.usedTokens) + " tokens" : "";
+  toggle.append(dot, words, meta, lineIcon("chevron"));
+  head.append(toggle);
+  deepbar.append(head);
+  // The buttons sit in their own row under the header, so a long title never fights them for width.
+  const controls = document.createElement("div");
+  controls.className = "deep-ctl";
+  if (deep.status === "awaiting" && deep.items.length && !app.deepEditing) controls.append(button("Approve plan", () => deepAction("approve"), "deep-act primary"));
+  else if (deep.status === "running") controls.append(button("Pause run", () => deepAction("pause"), "deep-act"));
+  else if (["paused", "blocked", "budget"].includes(deep.status)) controls.append(button("Resume run", () => deepAction("resume"), "deep-act"));
+  if (DEEP_LIVE.has(deep.status)) controls.append(button("Stop run", () => deepAction("stop"), "deep-act"));
+  if (controls.children.length) deepbar.append(controls);
+  if (open) {
+    const body = deepBody(deep);
+    body.id = "deepbar-body";
+    deepbar.append(body);
+    body.scrollTop = keepScroll;
+  }
+}
+async function deepAction(action, extra = {}) {
+  if (!app.sessionId) return false;
+  try {
+    const r = await api("/api/sessions/" + app.sessionId + "/deep", { method: "POST", body: JSON.stringify({ action, ...extra }) });
+    paintDeep(r.deep);
+    return true;
+  } catch (error) {
+    if (!error.auth) alert(error.message || "Deep run change failed");
+    return false;
+  }
+}
+setInterval(() => { if (app.deep && DEEP_LIVE.has(app.deep.status) && !app.deepEditing) paintDeep(); }, 15000);
 
 
 // ---------- Skeptical review ----------

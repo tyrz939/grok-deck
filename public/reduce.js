@@ -55,6 +55,28 @@ function walkImages(value, bucket, seen) {
   }
   if (value.ImageContent) walkImages(value.ImageContent, bucket, seen);
   if (value.content != null) walkImages(value.content, bucket, seen);
+  for (const line of mcpLines(value)) {
+    const m = line.trim().match(DATA_URL);
+    if (!m || bucket.length >= MAX_IMAGES) continue;
+    const found = pickImage({ type: "image", mimeType: m[1].toLowerCase(), data: m[2] });
+    const key = found && found.data.length + ":" + found.data.slice(0, 40);
+    if (found && !seen.has(key)) {
+      seen.add(key);
+      bucket.push(found);
+    }
+  }
+}
+
+// Grok reports an MCP tool's result as rawOutput { type: "MCP", output: { OkayOutput: "<text>\ndata:image/png;base64,..." } }
+// with no content blocks: each image block is a data URL on its own line. Seen on real Grok 1.0.92.
+const DATA_URL = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i;
+function mcpLines(value) {
+  if (value?.type !== "MCP" || !value.output || typeof value.output !== "object") return [];
+  return Object.values(value.output).filter((v) => typeof v === "string").join("\n").split("\n");
+}
+// The MCP result's text with its image lines left out.
+export function mcpText(value) {
+  return mcpLines(value).filter((line) => !DATA_URL.test(line.trim())).join("\n").trim();
 }
 
 export function extractImages(...values) {

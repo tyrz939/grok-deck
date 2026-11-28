@@ -19,15 +19,16 @@ import {
 import { accountUsage } from "./lib/billing.js";
 import { browseDir, defaultDir, makeDir } from "./lib/browse.js";
 import { addSubscription, removeSubscription, sendPush, vapidKeys } from "./lib/push.js";
-import { cancelQueued, enqueue, hasLoopItem, loadQueues, queueFor, sendNow } from "./lib/queue.js";
+import { cancelQueued, enqueue, enqueueAndNow, hasLoopItem, loadQueues, queueFor, sendNow } from "./lib/queue.js";
 import { createLoop, deleteLoop, isLoopTurn, loopsFor, parseLoopCommand, startLoops, stopLoopTimers, updateLoop, flushLoops } from "./lib/loops.js";
 import { flushRunning, setShuttingDown as stopRecovery, startRecovery } from "./lib/recover.js";
 import { cleanThemeId, listThemes } from "./lib/theme.js";
 import { cancelAll as cancelSkeptics, cancelReview, dismiss as dismissReview, getSettings as skepticSettings, reviewCount, loadSettings as loadSkepticSettings, reviewFor, usageFor as skepticUsage, sendIssues, setSettings as setSkepticSettings, startReview, startSkeptic, sweepStrayReviewSessions, userSent as skepticUserSent } from "./lib/skeptic.js";
-import { LONG_RULES, beginLongRun, flushRuns, isLongRun, loadRuns, longRunFor, setShuttingDown, startSupervisor, steerOptions, stopLongRun } from "./lib/longrun.js";
+import { LONG_RULES, approveChecks, beginLongRun, flushRuns, isLongRun, isVerifying, loadRuns, longRunFor, setShuttingDown, startSupervisor, steerOptions, stopLongRun } from "./lib/longrun.js";
+import { approveDeep, deepFor, flushDeepRuns, isDeepRun, isDeepVerifying, loadDeepRuns, pauseDeep, resumeDeep, setShuttingDown as setDeepShuttingDown, startDeepRun, startDeepSupervisor, steerOptions as deepSteerOptions, stopDeep } from "./lib/deep.js";
 import { bindAddresses, clientIp, hostAllowedName, isAllowedIp, lanAddresses, lanHostAllowed } from "./lib/net.js";
 import { getDataDir, getPort, publicDir } from "./lib/paths.js";
-import { activeMap, isBusy, answerPermission, lastEventId, cancelSubagent, cancelTurn, getTurn, startTurn, stopAll, turnEvents, viewTurn, forgetTurn, answerPlan, answerQuestion, watchPayload } from "./lib/runner.js";
+import { activeMap, isBusy, answerPermission, lastEventId, cancelSubagent, cancelTurn, getTurn, startTurn, cleanContextWindow, stopAll, turnEvents, viewTurn, forgetTurn, answerPlan, answerQuestion, watchPayload } from "./lib/runner.js";
 import {
   applyManualTitle,
   cleanEffort,
@@ -183,7 +184,7 @@ async function transcriptFor(id) {
   if (!record && !turn) return null;
   if (turn && !turn.done) {
     const view = viewTurn(turn);
-    return { session: record, ...view, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), skeptic: await reviewFor(id) };
+    return { session: record, ...view, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), deep: deepFor(id), skeptic: await reviewFor(id) };
   }
   const disk = await loadTranscript(id);
   disk.messages = applyQuestions(disk.messages, (await getMeta()).sessions?.[id]?.asked);
@@ -197,9 +198,9 @@ async function transcriptFor(id) {
     if (diskLongEnough && tail && tail.role === "status" && !messages.some((message) => message.role === "status" && message.text === tail.text)) {
       messages = [...messages, tail];
     }
-    return { session: record, messages, cursor: lastEventId(turn), running: false, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), skeptic: await reviewFor(id) };
+    return { session: record, messages, cursor: lastEventId(turn), running: false, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), deep: deepFor(id), skeptic: await reviewFor(id) };
   }
-  return { session: record, messages: disk.messages, cursor: 0, running: false, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), skeptic: await reviewFor(id) };
+  return { session: record, messages: disk.messages, cursor: 0, running: false, queue: queueFor(id), loops: loopsFor(id), longRun: longRunFor(id), deep: deepFor(id), skeptic: await reviewFor(id) };
 }
 
 function manifestFor(appearance) {
@@ -312,7 +313,7 @@ async function handleApi(req, res, url) {
   if (req.method === "GET" && pathname === "/api/health") {
     let pending = false;
     try { await fs.access(path.join(getDataDir(), "update-pending")); pending = true; } catch { /* none */ }
-    sendJson(res, 200, { ok: true, version: 3, busy: activeMap().size + reviewCount(), busyInteractive: [...activeMap().keys()].filter((id) => !isLongRun(id)).length + reviewCount(), updatePending: pending });
+    sendJson(res, 200, { ok: true, version: 3, busy: activeMap().size + reviewCount(), busyInteractive: [...activeMap().keys()].filter((id) => !isLongRun(id) && !isDeepRun(id)).length + reviewCount(), updatePending: pending });
     return;
   }
 
@@ -541,6 +542,11 @@ async function handleApi(req, res, url) {
       sendJson(res, 404, { error: "Not found" });
       return;
     }
+    const askedH = url.searchParams.get("h");
+    if (askedH !== null && askedH !== found.version.blob.slice(0, 12)) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
     const headers = { ...artifactHeaders(found.art, url.searchParams.get("download") === "1"), "Content-Length": found.size };
     res.writeHead(200, withSecurity(headers));
     if (req.method === "HEAD") {
@@ -608,6 +614,15 @@ async function handleApi(req, res, url) {
       sendJson(res, 200, { ok: true, longRun: await stopLongRun(id) });
       return;
     }
+    if (body.action === "approve-checks") {
+      try {
+        sendJson(res, 200, { ok: true, longRun: await approveChecks(id, typeof body.hash === "string" ? body.hash : "") });
+      } catch (error) {
+        if (error?.status !== 409) throw error;
+        sendJson(res, 409, { error: error.message, longRun: longRunFor(id) });
+      }
+      return;
+    }
     if (body.action === "start" || body.action === "resume") {
       const found = await findSession(id);
       if (!found) {
@@ -620,6 +635,37 @@ async function handleApi(req, res, url) {
       return;
     }
     sendJson(res, 400, { error: "Unknown action" });
+    return;
+  }
+
+  const deepMatch = pathname.match(/^\/api\/sessions\/([0-9a-f-]{36})\/deep$/i);
+  if (deepMatch && req.method === "POST") {
+    if (!wantsJson(req)) {
+      sendJson(res, 415, { error: "Use JSON" });
+      return;
+    }
+    const id = deepMatch[1];
+    const body = await readBody(req);
+    let run = null;
+    try {
+      if (body.action === "approve") run = await approveDeep(id, body.items);
+      else if (body.action === "pause") run = await pauseDeep(id);
+      else if (body.action === "resume") run = await resumeDeep(id);
+      else if (body.action === "stop") run = await stopDeep(id);
+      else {
+        sendJson(res, 400, { error: "Unknown action" });
+        return;
+      }
+    } catch (error) {
+      if (!error?.status) throw error;
+      sendJson(res, error.status, { error: error.message, deep: deepFor(id) });
+      return;
+    }
+    if (!run) {
+      sendJson(res, 409, { error: "That does not apply to the run now", deep: deepFor(id) });
+      return;
+    }
+    sendJson(res, 200, { ok: true, deep: run });
     return;
   }
 
@@ -661,7 +707,7 @@ async function handleApi(req, res, url) {
       return;
     }
     if (body.action === "cancel") {
-      cancelReview(id, "Cancelled by the user", "user");
+      cancelReview(id, "Cancelled by John", "user");
       sendJson(res, 200, { ok: true, skeptic: await reviewFor(id) });
       return;
     }
@@ -740,7 +786,7 @@ async function handleApi(req, res, url) {
     return;
   }
 
-  const queueMatch = pathname.match(/^\/api\/sessions\/([0-9a-f-]{36})\/queue(?:\/([0-9a-f-]{36})(\/now)?)?$/i);
+  const queueMatch = pathname.match(/^\/api\/sessions\/([0-9a-f-]{36})\/queue(?:\/([0-9a-f-]{36}|now)(\/now)?)?$/i);
   if (queueMatch) {
     const [, id, qid, now] = queueMatch;
     if (req.method === "POST" && !qid) {
@@ -749,6 +795,15 @@ async function handleApi(req, res, url) {
         return;
       }
       const qidNew = enqueue(id, await readBody(req));
+      sendJson(res, 200, { ok: true, id: qidNew, queue: queueFor(id), longRun: longRunFor(id) });
+      return;
+    }
+    if (req.method === "POST" && qid === "now" && !now) {
+      if (!wantsJson(req)) {
+        sendJson(res, 415, { error: "Use JSON" });
+        return;
+      }
+      const qidNew = enqueueAndNow(id, await readBody(req));
       sendJson(res, 200, { ok: true, id: qidNew, queue: queueFor(id), longRun: longRunFor(id) });
       return;
     }
@@ -801,6 +856,8 @@ async function handleApi(req, res, url) {
     if (body.effort != null) patch.effort = cleanEffort(body.effort);
     if (body.permissionMode != null) patch.permissionMode = cleanMode(body.permissionMode);
     if (body.ultra != null) patch.ultra = !!body.ultra;
+    if (body.ultra === false && isDeepRun(id)) await stopDeep(id, "Deep mode was turned off");
+    if (body.contextWindow != null) patch.contextWindow = cleanContextWindow(body.contextWindow);
     if (body.plan != null) {
       patch.plan = !!body.plan;
       if (patch.plan) patch.planUsed = true;
@@ -892,7 +949,7 @@ async function handleApi(req, res, url) {
   }
 
   // An attachment: the raw file as the body, its name in ?name=. It goes into the media store; sending the message
-  // copies it into the working folder. Over the cap it is read and thrown away, so the answer can be sent.
+  // copies it into the working folder (up to 1 GB). Over the cap it is read and thrown away, so the answer can be sent.
   if (req.method === "POST" && pathname === "/api/uploads") {
     const name = String(url.searchParams.get("name") || "file");
     const declared = Number(req.headers["content-length"]) || 0;
@@ -901,21 +958,12 @@ async function handleApi(req, res, url) {
       sendJson(res, 413, { error: name.split(/[\\/]/).pop().slice(-120) + " is " + sizeLabel(declared) + ", over the " + sizeLabel(MAX_UPLOAD) + " limit." });
       return;
     }
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > MAX_UPLOAD) {
-        req.resume();
-        sendJson(res, 413, { error: name.split(/[\\/]/).pop().slice(-120) + " is over the " + sizeLabel(MAX_UPLOAD) + " limit." });
-        return;
-      }
-      chunks.push(chunk);
-    }
+    // Streamed straight to disk: a video of a gigabyte never sits in memory.
     try {
-      sendJson(res, 200, await saveUpload(Buffer.concat(chunks), name));
+      sendJson(res, 200, await saveUpload(req, name, declared));
     } catch (error) {
-      sendJson(res, error.status || 500, { error: error.message });
+      req.resume();
+      if (!res.headersSent) sendJson(res, error.status || 500, { error: error.status ? error.message : "Upload failed" });
     }
     return;
   }
@@ -932,9 +980,34 @@ async function handleApi(req, res, url) {
       return;
     }
     const title = body.title ? cleanTitle(body.title) : "";
+    if (sessionId && (isVerifying(sessionId) || isDeepVerifying(sessionId))) {
+      sendJson(res, 409, { error: "Checking the run's claim; try again in a moment" });
+      return;
+    }
     if (sessionId) skepticUserSent(sessionId);
     // While a long run is going, a typed message is a steering turn under the run's rules and approval mode.
     const steer = sessionId && isLongRun(sessionId) && !isBusy(sessionId) ? steerOptions(sessionId, body.prompt) : null;
+    // Deep mode: with a Deep run going, a message steers it (or, while its plan waits, asks for another plan).
+    // With Deep on and no run going, the message starts one: the first turn only plans.
+    const deepSteer = !steer && sessionId && isDeepRun(sessionId) && !isBusy(sessionId) ? deepSteerOptions(sessionId, body.prompt) : null;
+    const wantsDeep = !steer && !deepSteer && !body.longRun && !(sessionId && (isLongRun(sessionId) || isDeepRun(sessionId))) && (body.ultra != null ? !!body.ultra : !!(sessionId && (await getMeta()).sessions?.[sessionId]?.ultra));
+    if (wantsDeep) {
+      const started = await startDeepRun({
+        sessionId,
+        cwd: body.cwd,
+        prompt: body.prompt,
+        images: body.images,
+        files: body.files,
+        model: body.model,
+        effort: body.effort,
+        permissionMode: body.permissionMode,
+        contextWindow: body.contextWindow,
+        title,
+      });
+      if (body.theme && !sessionId) await setSessionPrefs(started.sessionId, { theme: cleanThemeId(body.theme, "") });
+      sendJson(res, 200, started);
+      return;
+    }
     const result = await startTurn({
       sessionId,
       cwd: body.cwd,
@@ -945,10 +1018,12 @@ async function handleApi(req, res, url) {
       effort: body.effort,
       permissionMode: steer ? steer.permissionMode : body.permissionMode,
       ultra: body.ultra,
+      contextWindow: body.contextWindow,
       plan: body.plan,
       title,
       extraRules: body.longRun || (sessionId && isLongRun(sessionId)) ? LONG_RULES.join("\n") : undefined,
       longRun: !!(body.longRun || (sessionId && isLongRun(sessionId))),
+      ...(deepSteer || {}),
     });
     if (body.longRun && !sessionId) {
       await beginLongRun(result.sessionId, {
@@ -1177,6 +1252,7 @@ async function main() {
   await fs.mkdir(getDataDir(), { recursive: true, mode: 0o700 });
   await migrateMeta();
   await loadRuns();
+  await loadDeepRuns();
   await loadQueues();
   const skillDir = await pstackPlugin();
   if (skillDir) console.log("pstack skills", skillDir);
@@ -1196,6 +1272,10 @@ async function main() {
     const name = await sessionTitle(run.id, "");
     sendPush({ title: head + " · " + name, body: String(body || "").slice(0, 160), url: "/s/" + run.id, tag: "long-" + run.id, urgent: head !== "Long run done" }).catch(() => {});
   });
+  startDeepSupervisor(async (run, head, body, urgent = true) => {
+    const name = await sessionTitle(run.id, "");
+    sendPush({ title: head + " · " + name, body: String(body || "").slice(0, 160), url: "/s/" + run.id, tag: "deep-" + run.id, urgent }).catch(() => {});
+  });
   await fs.rm(path.join(getDataDir(), "update-pending"), { force: true });
   const theme = await getTheme(await getThemePref());
   console.log("theme", theme.fallback ? "fallback" : theme.slug, theme.mode);
@@ -1213,12 +1293,14 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.log("shutdown", signal);
   setShuttingDown();
+  setDeepShuttingDown();
   stopRecovery();
   cancelSkeptics();
   stopLoopTimers();
   await stopAll();
   await flushLoops();
   await flushRuns();
+  await flushDeepRuns();
   await flushRunning();
   for (const server of servers.values()) server.close();
   for (const server of tlsServers.values()) server.close();
@@ -1250,6 +1332,7 @@ turnEvents.on("finished", async ({ id, stopReason, title, error }) => {
   if (stopReason === "cancelled" || stopReason === "denied") return;
   if (isLoopTurn(id)) return; // lib/loops.js pushes only on failure or DONE
   if (isLongRun(id) || longRunFor(id)?.status === "running") return; // the long-run supervisor sends its own
+  if (isDeepRun(id)) return; // so does the Deep run: it speaks when a plan is ready, a run needs John, or it ends
   const name = await sessionTitle(id, title);
   if (stopReason === "error") sendPush({ title: "Error · " + name, body: String(error || "Grok stopped with an error").slice(0, 160), url: "/s/" + id, tag: "end-" + id, urgent: true }).catch(() => {});
   else sendPush({ title: "Done · " + name, body: stopReason === "end_turn" ? "Grok finished." : "Stopped: " + stopReason, url: "/s/" + id, tag: "end-" + id }).catch(() => {});
